@@ -1,0 +1,61 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Environment secrets and local overrides
+.env
+.env.local
+.env.*.local
+
+# Datasets (keep directory structure tracked via .gitkeep)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# Trained model artifacts (keep directory tracked via .gitkeep)
+models/*
+!models/.gitkeep
+*.joblib
+*.pkl
+
+# Temporary and log files
+*.tmp
+*.temp
+*.log
+*.swp
+*.swo
+*~
+tmp/
+temp/
+
+# IDE and OS files
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Sensitive document content and raw media
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.bmp
+*.webp
+*.doc
+*.docx
+*.csv
+*.parquet
