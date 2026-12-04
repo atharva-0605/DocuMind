@@ -37,15 +37,18 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 .
 ├── ml/
 │   ├── __init__.py
-│   └── config.py
+│   ├── config.py
+│   └── download_data.py
 ├── data/
 │   ├── raw/
 │   └── processed/
 ├── models/
 ├── tests/
+│   ├── test_dataset.py
 │   └── test_environment.py
 ├── .env.example
 ├── .gitignore
+├── DATASETS.md
 ├── requirements.txt
 ├── README.md
 └── task.md
@@ -83,5 +86,6 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1, Phase 1.1 — Project Initialization.
-- Only the project skeleton, Python virtual environment, Stage 1 dependencies, OCR verification, minimal configuration, and environment smoke tests are set up. Dataset acquisition, preprocessing, model training, and API endpoints are not yet implemented.
+- **Current Phase:** Stage 1, Phase 1.2 — Dataset Selection and Acquisition (completed).
+- Acquired and verified 1,395 documents (250 per known class across `Invoice`, `Receipt`, `Resume`, `Letter`, `Form`, plus 145 held-out `Unknown` evaluation documents) stored externally in `E:/DocuSafe_Data_V2` with `manifest.csv` and documented in [DATASETS.md](DATASETS.md).
+- OCR extraction, text preprocessing, data splitting, TF-IDF feature engineering, model training, and API endpoints are not yet implemented.

@@ -68,10 +68,12 @@ def test_canonical_document_classes() -> None:
 
 def test_data_dir_configuration(monkeypatch, tmp_path) -> None:
     """Verify DATA_DIR defaults inside the project and supports overrides."""
-    assert DATA_DIR == PROJECT_ROOT / "data"
     assert RAW_DATA_DIR == DATA_DIR / "raw"
     assert PROCESSED_DATA_DIR == DATA_DIR / "processed"
     assert MODELS_DIR == PROJECT_ROOT / "models"
+
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    assert resolve_data_dir() == PROJECT_ROOT / "data"
 
     custom_dir = tmp_path / "external_data"
     monkeypatch.setenv("DATA_DIR", str(custom_dir))
