@@ -510,16 +510,21 @@ def test_complete_checkpoint_resume_validation_and_notebook_contract(tmp_path: P
             PIITrainingConfig(output_dir=str(tmp_path / "out"), data_dir=str(tmp_path), fp16=True, device="cpu", resume_from_checkpoint=str(good_ckpt))
         )
 
-    # 3. Verify corrected Colab notebook contract (FP32 default, consistent eval fp16, RUN_FULL_TRAINING=False, empty outputs)
+    # 3. Verify synchronized Colab notebook contract (FP32 default, consistent eval fp16, RUN_FULL_TRAINING=False, empty outputs, export manifests)
     nb_path = Path("notebooks/DocuSafe_PII_Training.ipynb")
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert len(nb["cells"]) == 16
+    assert "widgets" not in nb.get("metadata", {})
     sources = "\n".join("".join(c["source"]) for c in nb["cells"])
     assert "OPTIONAL_ENABLE_FP16 = False" in sources
     assert "fp16=OPTIONAL_ENABLE_FP16" in sources
     assert "use_fp16=BASE_CFG['fp16']" in sources
     assert "RUN_FULL_TRAINING = False" in sources
+    assert "RUN_FULL_TRAINING = True" not in sources
     assert "SMOKE_GATE_PASSED" in sources
-    assert "run_positive_entity_overfit_diagnostic" in sources
+    assert "development_target_report.json" in sources
+    assert "export_checksums.json" in sources
+    assert "colab_trained_pii_artifacts.zip.sha256" in sources
     for cell in nb["cells"]:
         if cell["cell_type"] == "code":
             assert cell["outputs"] == []
