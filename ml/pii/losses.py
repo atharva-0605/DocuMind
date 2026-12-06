@@ -20,12 +20,17 @@ def decode_bitmasks_to_boolean_tensor(
     allowed_label_masks: torch.Tensor,
     num_labels: int = NUM_BIO_LABELS,
 ) -> torch.Tensor:
-    """Decode 19-bit integer bitmasks [B, T] into boolean tensor [B, T, C]."""
+    """Decode non-negative integer bitmasks [B, T] into boolean tensor [B, T, C]."""
     if num_labels <= 0 or num_labels > 62:
         raise ValueError(f"num_labels must lie in [1, 62], got {num_labels}")
+    masks_i64 = allowed_label_masks.to(torch.int64)
+    max_valid_mask = (1 << num_labels) - 1
+    if bool(((masks_i64 < 0) | (masks_i64 > max_valid_mask)).any()):
+        raise ValueError(
+            f"allowed_label_masks contains out-of-range bitmask outside [0, {max_valid_mask}]."
+        )
     shifts = torch.arange(num_labels, device=allowed_label_masks.device, dtype=torch.int64)
-    masks_i64 = allowed_label_masks.to(torch.int64).unsqueeze(-1)
-    return ((masks_i64 >> shifts) & 1).bool()
+    return ((masks_i64.unsqueeze(-1) >> shifts) & 1).bool()
 
 
 def compute_partial_label_loss(
@@ -38,8 +43,8 @@ def compute_partial_label_loss(
     """Compute partial-label NLL over allowed label sets stably in float32.
 
     Returns (loss_tensor, supervised_token_count).
-    Supports reduction='mean' (average over supervised tokens) or 'sum' (ideal for exact
-    normalization across gradient-accumulation microbatches with unequal supervised tokens).
+    Supports reduction='mean' (average over supervised tokens), 'sum' (exact supervised-token
+    normalization across gradient-accumulation microbatches), or 'none'.
     """
     if logits.ndim != 3:
         raise ValueError(f"Expected logits shape [B, T, C], got {tuple(logits.shape)}")
@@ -57,7 +62,9 @@ def compute_partial_label_loss(
             raise ValueError(
                 f"supervision_mask shape {tuple(supervision_mask.shape)} != {(batch_size, seq_len)}"
             )
-        sup_bool = supervision_mask > 0
+        if bool(((supervision_mask != 0) & (supervision_mask != 1)).any()):
+            raise ValueError("supervision_mask must contain strictly binary values {0, 1}.")
+        sup_bool = supervision_mask == 1
         inconsistent = sup_bool & (~is_supervised)
         if bool(inconsistent.any()):
             raise ValueError(
@@ -67,10 +74,16 @@ def compute_partial_label_loss(
 
     sup_count = int(is_supervised.sum().item())
     if sup_count == 0:
-        # Differentiable zero tensor with exact zero gradient on logits.
-        return logits_f32.sum() * 0.0, 0
+        # Differentiable finite zero even if raw logits contain +/-inf or NaN at ignored positions.
+        safe_zero = (torch.nan_to_num(logits_f32, nan=0.0, posinf=0.0, neginf=0.0) * 0.0).sum()
+        if reduction == "none":
+            out_zero = (torch.nan_to_num(logits_f32, nan=0.0, posinf=0.0, neginf=0.0) * 0.0).sum(dim=-1)
+            return out_zero, 0
+        return safe_zero, 0
 
     sup_logits = logits_f32[is_supervised]       # [N_sup, C]
+    if not bool(torch.isfinite(sup_logits).all()):
+        raise FloatingPointError("Non-finite logits encountered on supervised token positions.")
     sup_allowed = allowed_bool[is_supervised]    # [N_sup, C] (each row >= 1 True guaranteed)
 
     log_z_all = torch.logsumexp(sup_logits, dim=-1)

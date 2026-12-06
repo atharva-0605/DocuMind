@@ -1,8 +1,11 @@
-"""Stage 2 DistilBERT PII token classification training, checkpointing, and evaluation runner.
+"""Stage 2 DistilBERT PII token classification training, checkpointing, resumption, and evaluation.
 
-Supports local CPU smoke verification and single-GPU Colab fine-tuning using custom 19-bit
-partial-label marginal cross-entropy, microbatch supervised-token-normalized gradient
-accumulation, and document-level coverage-aware validation selection.
+Provides:
+- Stable FP32 default GPU/CPU training (with explicit opt-in FP16 GradScaler overflow recovery).
+- Supervised-token-normalized gradient accumulation shared identically across normal & tail batches.
+- Complete validated checkpoint resumption (weights + optimizer + scheduler + scaler + RNG + step/epoch).
+- Full document-level coverage-aware validation telemetry & BIO/O-share diagnostics.
+- Controlled positive-entity training-only overfit diagnostic to verify learnability.
 """
 
 from __future__ import annotations
@@ -14,9 +17,8 @@ import os
 import random
 import shutil
 import time
-from collections import defaultdict
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -31,6 +33,7 @@ from transformers import (
     get_linear_schedule_with_warmup,
 )
 
+from ml.pii.alignment import IGNORE_LABEL_ID
 from ml.pii.config import (
     DEFAULT_PII_MAX_SEQ_LENGTH,
     DEFAULT_PII_STRIDE_TOKENS,
@@ -47,7 +50,6 @@ from ml.pii.metrics import (
 from ml.pii.schema import BIO_LABELS, ID_TO_LABEL, LABEL_TO_ID, PII_ENTITY_TYPES
 from ml.pii.tokenization import (
     PINNED_TOKENIZER_FILES,
-    PINNED_TOKENIZER_REPO_ID,
     PINNED_TOKENIZER_REVISION,
     resolve_tokenizer_cache_dir,
     verify_tokenizer_cache,
@@ -76,7 +78,8 @@ class PIITrainingConfig:
     early_stopping_patience: int = 2
     min_delta_f1: float = 1e-4
     device: str = "auto"
-    fp16: bool | None = None
+    fp16: bool = False  # Stable FP32 default; FP16 requires explicit opt-in
+    max_consecutive_overflows: int = 8
     pad_to_multiple_of: int | None = 8
     cpu_threads: int = 2
     max_length: int = DEFAULT_PII_MAX_SEQ_LENGTH
@@ -93,6 +96,11 @@ def _sha256_file(path: Path) -> str:
         while chunk := f.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _sync_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
 
 
 def set_deterministic_seed(seed: int) -> None:
@@ -148,6 +156,14 @@ def initialize_distilbert_token_classifier(
         local_files_only=local_files_only,
     )
 
+    # Verify exact schema and tokenizer alignment
+    actual_l2i = {str(k): int(v) for k, v in model.config.label2id.items()}
+    actual_i2l = {int(k): str(v) for k, v in model.config.id2label.items()}
+    if actual_l2i != label2id or actual_i2l != id2label:
+        raise ValueError("Loaded model label2id/id2label mappings do not match canonical schema.")
+    if int(model.config.num_labels) != len(BIO_LABELS):
+        raise ValueError(f"Expected {len(BIO_LABELS)} output labels, got {model.config.num_labels}")
+
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
@@ -156,14 +172,15 @@ def initialize_distilbert_token_classifier(
         "revision": revision,
         "tokenizer_revision": PINNED_TOKENIZER_REVISION,
         "license": "apache-2.0",
+        "vocab_size": int(getattr(config, "vocab_size", 0)),
         "num_labels": int(config.num_labels),
         "num_hidden_layers": int(getattr(config, "n_layers", getattr(config, "num_hidden_layers", 0))),
         "hidden_size": int(getattr(config, "dim", getattr(config, "hidden_size", 0))),
         "num_attention_heads": int(getattr(config, "n_heads", getattr(config, "num_attention_heads", 0))),
         "total_parameters": total_params,
         "trainable_parameters": trainable_params,
-        "label2id": dict(config.label2id),
-        "id2label": {str(k): v for k, v in config.id2label.items()},
+        "label2id": actual_l2i,
+        "id2label": {str(k): v for k, v in actual_i2l.items()},
     }
     return model, model_info
 
@@ -203,6 +220,10 @@ def load_validation_ground_truth(
             "unsupported_spans": json.loads(row["unsupported_spans_json"]),
             "missing_categories": json.loads(row["missing_categories_json"]),
         }
+
+    missing_gt = doc_set - set(gt_map.keys())
+    if missing_gt:
+        raise ValueError(f"Missing ground-truth metadata for {len(missing_gt)} validation document(s).")
     return gt_map
 
 
@@ -220,7 +241,9 @@ def evaluate_model_on_validation(
     total_loss_sum = 0.0
     total_sup_tokens = 0
     per_doc_windows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    gt_bio_counts: Counter[str] = Counter()
 
+    _sync_device(device)
     t0 = time.perf_counter()
     for batch in val_loader:
         input_ids = batch["input_ids"].to(device)
@@ -232,6 +255,9 @@ def evaluate_model_on_validation(
             outputs = model(input_ids=input_ids, attention_mask=attention_mask)
             logits = outputs.logits
 
+        if not bool(torch.isfinite(logits).all()):
+            raise FloatingPointError("Non-finite logits produced during validation evaluation.")
+
         loss_sum, sup_cnt = compute_partial_label_loss(
             logits,
             allowed_masks,
@@ -240,6 +266,11 @@ def evaluate_model_on_validation(
         )
         total_loss_sum += float(loss_sum.item())
         total_sup_tokens += sup_cnt
+
+        for b_row, s_row in zip(batch["bio_labels"].tolist(), batch["supervision_mask"].tolist()):
+            for b_id, s_flag in zip(b_row, s_row):
+                if s_flag == 1 and b_id != IGNORE_LABEL_ID:
+                    gt_bio_counts[ID_TO_LABEL[b_id]] += 1
 
         pred_ids_batch = logits.argmax(dim=-1).cpu().tolist()
         for meta, pred_ids in zip(batch["metadata"], pred_ids_batch):
@@ -258,16 +289,26 @@ def evaluate_model_on_validation(
                 }
             )
 
+    _sync_device(device)
     eval_seconds = time.perf_counter() - t0
     val_loss = total_loss_sum / total_sup_tokens if total_sup_tokens > 0 else 0.0
 
+    missing_pred_docs = set(val_gt_map.keys()) - set(per_doc_windows.keys())
+    if missing_pred_docs:
+        raise ValueError(
+            f"Validation evaluation missing predictions for {len(missing_pred_docs)} ground-truth document(s)."
+        )
+
     doc_records: list[dict[str, Any]] = []
+    agg_tag_counts: Counter[str] = Counter()
     agg_bio = {"total_tokens": 0, "total_non_o_tokens": 0, "raw_invalid_bio_transitions": 0}
     for did, win_preds in per_doc_windows.items():
         gt = val_gt_map[did]
         pred_spans, bio_st = aggregate_window_predictions_to_document(win_preds)
-        for k in agg_bio:
-            agg_bio[k] += bio_st[k]
+        agg_bio["total_tokens"] += bio_st["total_tokens"]
+        agg_bio["total_non_o_tokens"] += bio_st["total_non_o_tokens"]
+        agg_bio["raw_invalid_bio_transitions"] += bio_st["raw_invalid_bio_transitions"]
+        agg_tag_counts.update(bio_st.get("tag_counts", {}))
         doc_records.append(
             {
                 "document_id": did,
@@ -281,7 +322,9 @@ def evaluate_model_on_validation(
             }
         )
 
+    agg_bio["tag_counts"] = dict(agg_tag_counts)
     metrics = evaluate_corpus_predictions(doc_records, bio_diagnostics=agg_bio)
+    metrics["bio_decoding"]["ground_truth_bio_distribution"] = dict(gt_bio_counts)
     metrics["validation_loss"] = round(val_loss, 6)
     metrics["supervised_tokens"] = total_sup_tokens
     metrics["eval_seconds"] = round(eval_seconds, 3)
@@ -301,14 +344,14 @@ def run_microbatch_accumulation_step(
 ) -> tuple[float, int, float, float]:
     """Run forward+backward across accumulation microbatches normalized by total supervised tokens.
 
-    Normalizing each microbatch's sum loss by the exact supervised-token total across ALL
-    microbatches inside the accumulation window guarantees identical gradient weighting
-    regardless of variable window lengths or masked '-100' density per microbatch.
+    If total_sup_tokens == 0 across all microbatches, skips backward safely (zero weight decay trigger).
     Returns (step_mean_loss, total_supervised_tokens, forward_sec, backward_sec).
     """
     total_sup_tokens = sum(int(b["supervision_mask"].sum().item()) for b in accum_batches)
-    denom = max(1, total_sup_tokens)
+    if total_sup_tokens == 0:
+        return 0.0, 0, 0.0, 0.0
 
+    denom = float(total_sup_tokens)
     step_loss_sum = 0.0
     fwd_sec = 0.0
     bwd_sec = 0.0
@@ -319,6 +362,7 @@ def run_microbatch_accumulation_step(
         allowed_masks = mb["allowed_label_masks"].to(device)
         sup_mask = mb["supervision_mask"].to(device)
 
+        _sync_device(device)
         t_f0 = time.perf_counter()
         with torch.amp.autocast("cuda", enabled=(use_fp16 and device.type == "cuda")):
             outputs = model(input_ids=input_ids, attention_mask=attention_mask)
@@ -329,20 +373,144 @@ def run_microbatch_accumulation_step(
             sup_mask,
             reduction="sum",
         )
+        _sync_device(device)
         fwd_sec += time.perf_counter() - t_f0
 
-        step_loss_sum += float(loss_sum.item())
-        scaled_loss = loss_sum / float(denom)
+        if mb_sup == 0:
+            continue
+
+        loss_scalar = float(loss_sum.item())
+        if not math.isfinite(loss_scalar):
+            raise FloatingPointError(f"Non-finite training loss encounter: {loss_scalar}")
+        step_loss_sum += loss_scalar
+        scaled_loss = loss_sum / denom
 
         t_b0 = time.perf_counter()
-        if scaler is not None and use_fp16 and device.type == "cuda":
+        if scaler is not None and scaler.is_enabled():
             scaler.scale(scaled_loss).backward()
         else:
             scaled_loss.backward()
+        _sync_device(device)
         bwd_sec += time.perf_counter() - t_b0
 
-    mean_loss = step_loss_sum / total_sup_tokens if total_sup_tokens > 0 else 0.0
+    mean_loss = step_loss_sum / denom
     return mean_loss, total_sup_tokens, fwd_sec, bwd_sec
+
+
+def _execute_accumulated_optimizer_step(
+    *,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Any,
+    scaler: Any,
+    accum_batches: Sequence[Mapping[str, Any]],
+    device: torch.device,
+    use_fp16: bool,
+    max_grad_norm: float,
+    consecutive_overflows: int,
+    max_consecutive_overflows: int,
+) -> dict[str, Any]:
+    """Unified optimizer step across normal & tail accumulation windows with AMP overflow recovery."""
+    optimizer.zero_grad(set_to_none=True)
+    _sync_device(device)
+    t_s0 = time.perf_counter()
+
+    step_loss, sup_toks, f_s, b_s = run_microbatch_accumulation_step(
+        model=model,
+        accum_batches=accum_batches,
+        device=device,
+        use_fp16=use_fp16,
+        scaler=scaler,
+    )
+    if sup_toks == 0:
+        optimizer.zero_grad(set_to_none=True)
+        return {
+            "step_succeeded": False,
+            "skip_reason": "zero_supervision",
+            "step_loss": 0.0,
+            "sup_tokens": 0,
+            "grad_norm": 0.0,
+            "fwd_sec": f_s,
+            "bwd_sec": b_s,
+            "opt_sec": 0.0,
+            "step_sec": round(time.perf_counter() - t_s0, 6),
+            "consecutive_overflows": consecutive_overflows,
+            "windows_count": sum(int(mb["input_ids"].shape[0]) for mb in accum_batches),
+        }
+
+    t_o0 = time.perf_counter()
+    if scaler.is_enabled():
+        scaler.unscale_(optimizer)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm))
+        prev_scale = float(scaler.get_scale())
+        scaler.step(optimizer)
+        scaler.update()
+        _sync_device(device)
+        new_scale = float(scaler.get_scale())
+        o_s = time.perf_counter() - t_o0
+
+        # GradScaler skips optimizer.step() and shrinks scale on any Inf/NaN gradient cleanly.
+        overflow_skipped = (not math.isfinite(grad_norm)) or (new_scale < prev_scale)
+        if overflow_skipped:
+            optimizer.zero_grad(set_to_none=True)
+            new_consec = consecutive_overflows + 1
+            if new_consec >= max_consecutive_overflows:
+                raise FloatingPointError(
+                    f"Persistent FP16 gradient overflow across {new_consec} consecutive optimizer steps "
+                    f"(scale dropped to {new_scale}). Aborting unstable training."
+                )
+            return {
+                "step_succeeded": False,
+                "skip_reason": "amp_overflow_recovered",
+                "step_loss": step_loss,
+                "sup_tokens": sup_toks,
+                "grad_norm": None if not math.isfinite(grad_norm) else grad_norm,
+                "prev_scale": prev_scale,
+                "new_scale": new_scale,
+                "fwd_sec": f_s,
+                "bwd_sec": b_s,
+                "opt_sec": o_s,
+                "step_sec": round(time.perf_counter() - t_s0, 6),
+                "consecutive_overflows": new_consec,
+                "windows_count": sum(int(mb["input_ids"].shape[0]) for mb in accum_batches),
+            }
+
+        scheduler.step()
+        return {
+            "step_succeeded": True,
+            "skip_reason": None,
+            "step_loss": step_loss,
+            "sup_tokens": sup_toks,
+            "grad_norm": grad_norm,
+            "fwd_sec": f_s,
+            "bwd_sec": b_s,
+            "opt_sec": o_s,
+            "step_sec": round(time.perf_counter() - t_s0, 6),
+            "consecutive_overflows": 0,
+            "windows_count": sum(int(mb["input_ids"].shape[0]) for mb in accum_batches),
+        }
+
+    # Strict FP32 path: non-finite gradients must fail loudly
+    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm))
+    if not math.isfinite(grad_norm):
+        raise FloatingPointError(f"Non-finite gradient norm detected in FP32 training: {grad_norm}")
+    optimizer.step()
+    scheduler.step()
+    _sync_device(device)
+    o_s = time.perf_counter() - t_o0
+    return {
+        "step_succeeded": True,
+        "skip_reason": None,
+        "step_loss": step_loss,
+        "sup_tokens": sup_toks,
+        "grad_norm": grad_norm,
+        "fwd_sec": f_s,
+        "bwd_sec": b_s,
+        "opt_sec": o_s,
+        "step_sec": round(time.perf_counter() - t_s0, 6),
+        "consecutive_overflows": 0,
+        "windows_count": sum(int(mb["input_ids"].shape[0]) for mb in accum_batches),
+    }
 
 
 def save_pii_model_bundle(
@@ -361,7 +529,6 @@ def save_pii_model_bundle(
     bundle_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(bundle_dir), safe_serialization=True)
 
-    # Copy pinned tokenizer files directly so bundle is completely self-contained
     if tokenizer_cache_dir is not None and tokenizer_cache_dir.exists():
         for fname in PINNED_TOKENIZER_FILES:
             src = tokenizer_cache_dir / fname
@@ -415,6 +582,239 @@ def save_pii_model_bundle(
     return checksums
 
 
+def _save_resume_checkpoint(
+    *,
+    resume_dir: Path,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Any,
+    scaler: Any,
+    config: PIITrainingConfig,
+    dataset_fingerprints: Mapping[str, Any],
+    state_payload: Mapping[str, Any],
+) -> None:
+    """Persist full resumable training state cleanly outside best_model inference bundle."""
+    resume_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(resume_dir), safe_serialization=True)
+    full_state = dict(state_payload)
+    full_state["optimizer"] = optimizer.state_dict()
+    full_state["scheduler"] = scheduler.state_dict()
+    full_state["scaler"] = scaler.state_dict()
+    full_state["rng_python"] = random.getstate()
+    full_state["rng_numpy"] = np.random.get_state()
+    full_state["rng_torch_cpu"] = torch.get_rng_state()
+    if torch.cuda.is_available():
+        full_state["rng_torch_cuda"] = torch.cuda.get_rng_state_all()
+    full_state["compat"] = {
+        "model_name_or_path": config.model_name_or_path,
+        "revision": config.revision,
+        "tokenizer_revision": PINNED_TOKENIZER_REVISION,
+        "fp16": bool(config.fp16),
+        "train_subset": config.train_subset,
+        "val_subset": config.val_subset,
+        "train_parquet_sha256": dataset_fingerprints.get("train_parquet_sha256"),
+        "validation_parquet_sha256": dataset_fingerprints.get("validation_parquet_sha256"),
+    }
+    torch.save(full_state, resume_dir / "trainer_state.pt")
+
+
+def estimate_gpu_runtime_range(
+    *,
+    train_windows_per_sec: float,
+    val_eval_seconds: float,
+    checkpoint_write_seconds: float,
+    smoke_train_windows: int,
+    smoke_val_windows: int,
+    target_train_windows: int,
+    target_val_windows: int,
+    num_epochs: float,
+    evals_per_epoch: int = 1,
+) -> dict[str, Any]:
+    """Compute realistic runtime range isolating train compute, validation passes, and checkpoint I/O."""
+    train_rate = max(1e-3, train_windows_per_sec)
+    train_sec_est = (target_train_windows * num_epochs) / train_rate
+    val_sec_per_window = val_eval_seconds / max(1, smoke_val_windows)
+    total_evals = max(1, math.ceil(num_epochs * evals_per_epoch))
+    val_sec_est = target_val_windows * val_sec_per_window * total_evals
+    ckpt_sec_est = checkpoint_write_seconds * total_evals
+    nominal_min = (train_sec_est + val_sec_est + ckpt_sec_est) / 60.0
+    return {
+        "train_compute_minutes": round(train_sec_est / 60.0, 2),
+        "validation_minutes": round(val_sec_est / 60.0, 2),
+        "checkpoint_io_minutes": round(ckpt_sec_est / 60.0, 2),
+        "estimated_min_minutes": round(nominal_min * 0.85, 1),
+        "estimated_max_minutes": round(nominal_min * 1.25, 1),
+    }
+
+
+def run_positive_entity_overfit_diagnostic(
+    *,
+    data_dir: Path | None = None,
+    model_name_or_path: str = PROPOSED_BASE_CHECKPOINT,
+    revision: str = PINNED_TOKENIZER_REVISION,
+    device_str: str = "auto",
+    fp16: bool = False,
+    max_positive_docs: int = 16,
+    epochs: int = 6,
+    learning_rate: float = 5e-5,
+    seed: int = 42,
+    local_files_only: bool = False,
+    model: nn.Module | None = None,
+) -> dict[str, Any]:
+    """Controlled positive-entity training overfit check (training split only; never val/test or promoted)."""
+    set_deterministic_seed(seed)
+    device = resolve_execution_device(device_str)
+    if device.type == "cpu":
+        torch.set_num_threads(2)
+
+    root = (data_dir or PII_DATA_DIR).resolve()
+    smoke_ds = load_pii_window_dataset(split="train", subset="smoke", data_dir=root)
+    val_records = pd.read_parquet(
+        root / "interim/validated_records.parquet",
+        columns=[
+            "document_id",
+            "split",
+            "source_key",
+            "is_negative",
+            "canonical_spans_json",
+            "unsupported_spans_json",
+            "missing_categories_json",
+        ],
+    )
+    smoke_id_set = set(smoke_ds.document_ids)
+    train_pos_rows = val_records[
+        (val_records["split"] == "train")
+        & (val_records["document_id"].astype(str).isin(smoke_id_set))
+        & (~val_records["is_negative"])
+    ].to_dict("records")
+
+    selected_ids: list[str] = []
+    doc_gt: dict[str, dict[str, Any]] = {}
+    for row in train_pos_rows:
+        cans = json.loads(row["canonical_spans_json"])
+        if len(cans) >= 2:
+            did = str(row["document_id"])
+            selected_ids.append(did)
+            doc_gt[did] = {
+                "document_id": did,
+                "source_key": str(row["source_key"]),
+                "is_negative": False,
+                "canonical_spans": cans,
+                "unsupported_spans": json.loads(row["unsupported_spans_json"]),
+                "missing_categories": json.loads(row["missing_categories_json"]),
+            }
+            if len(selected_ids) >= max_positive_docs:
+                break
+
+    if not selected_ids:
+        raise ValueError("No positive training documents found in smoke slice for overfit diagnostic.")
+
+    diag_ds = load_pii_window_dataset(
+        split="train",
+        subset="smoke",
+        data_dir=root,
+        document_ids=selected_ids,
+    )
+    collator = PIIDynamicCollator(
+        pad_token_id=0,
+        max_length=DEFAULT_PII_MAX_SEQ_LENGTH,
+        pad_to_multiple_of=8 if device.type == "cuda" else None,
+    )
+    train_loader = DataLoader(diag_ds, batch_size=4, shuffle=True, collate_fn=collator)
+    eval_loader = DataLoader(diag_ds, batch_size=4, shuffle=False, collate_fn=collator)
+
+    if model is None:
+        model, _ = initialize_distilbert_token_classifier(
+            model_name_or_path=model_name_or_path,
+            revision=revision,
+            local_files_only=local_files_only,
+        )
+    model.to(device)
+    use_fp16 = bool(fp16 and device.type == "cuda")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=0.01)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+
+    def _eval_subset() -> dict[str, Any]:
+        return evaluate_model_on_validation(
+            model=model,
+            val_loader=eval_loader,
+            val_gt_map=doc_gt,
+            device=device,
+            use_fp16=use_fp16,
+        )
+
+    t0 = time.perf_counter()
+    initial_metrics = _eval_subset()
+    diag_history: list[dict[str, Any]] = []
+    consec_ov = 0
+    steps = 0
+    skipped = 0
+
+    for ep in range(1, epochs + 1):
+        model.train()
+        ep_losses: list[float] = []
+        for batch in train_loader:
+            res = _execute_accumulated_optimizer_step(
+                model=model,
+                optimizer=optimizer,
+                scheduler=_NoOpScheduler(),
+                scaler=scaler,
+                accum_batches=[batch],
+                device=device,
+                use_fp16=use_fp16,
+                max_grad_norm=1.0,
+                consecutive_overflows=consec_ov,
+                max_consecutive_overflows=8,
+            )
+            consec_ov = res["consecutive_overflows"]
+            if res["step_succeeded"]:
+                steps += 1
+                ep_losses.append(res["step_loss"])
+            else:
+                skipped += 1
+        cur = _eval_subset()
+        diag_history.append(
+            {
+                "epoch": ep,
+                "steps": steps,
+                "train_loss": round(sum(ep_losses) / max(1, len(ep_losses)), 6),
+                "eval_loss": cur["validation_loss"],
+                "micro_f1": cur["overall"]["micro_f1"],
+                "predicted_o_pct": cur["bio_decoding"]["predicted_o_pct"],
+                "predicted_entity_count": cur["overall"]["predicted_entity_count"],
+                "ground_truth_entity_count": cur["overall"]["ground_truth_entity_count"],
+                "tp": cur["overall"]["tp"],
+                "fp": cur["overall"]["fp"],
+                "fn": cur["overall"]["fn"],
+            }
+        )
+
+    return {
+        "diagnostic_docs": len(selected_ids),
+        "diagnostic_windows": len(diag_ds),
+        "device": str(device),
+        "use_fp16": use_fp16,
+        "successful_steps": steps,
+        "skipped_steps": skipped,
+        "initial_loss": initial_metrics["validation_loss"],
+        "initial_micro_f1": initial_metrics["overall"]["micro_f1"],
+        "final_loss": diag_history[-1]["eval_loss"],
+        "final_micro_f1": diag_history[-1]["micro_f1"],
+        "final_predicted_o_pct": diag_history[-1]["predicted_o_pct"],
+        "final_tp": diag_history[-1]["tp"],
+        "final_fp": diag_history[-1]["fp"],
+        "final_fn": diag_history[-1]["fn"],
+        "runtime_seconds": round(time.perf_counter() - t0, 3),
+        "history": diag_history,
+        "learning_verified": bool(diag_history[-1]["micro_f1"] >= 0.50),
+    }
+
+
+class _NoOpScheduler:
+    def step(self) -> None:
+        return
+
+
 def train_distilbert_pii(
     config: PIITrainingConfig,
     *,
@@ -422,17 +822,14 @@ def train_distilbert_pii(
     model_info: Mapping[str, Any] | None = None,
     local_files_only: bool = False,
 ) -> dict[str, Any]:
-    """Execute complete Phase 2.4 training loop with partial-label loss and early stopping."""
+    """Execute Phase 2.4 DistilBERT fine-tuning with safe precision, complete resumption, and telemetry."""
     t_total_start = time.perf_counter()
     set_deterministic_seed(config.seed)
     device = resolve_execution_device(config.device)
     if device.type == "cpu":
         torch.set_num_threads(max(1, min(config.cpu_threads, os.cpu_count() or 2)))
 
-    use_fp16 = bool(config.fp16) if config.fp16 is not None else (device.type == "cuda")
-    if device.type == "cpu" and use_fp16:
-        use_fp16 = False
-
+    use_fp16 = bool(config.fp16) and (device.type == "cuda")
     data_dir = Path(config.data_dir).resolve()
     out_dir = Path(config.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -445,9 +842,41 @@ def train_distilbert_pii(
         json.loads(fp_path.read_text(encoding="utf-8")) if fp_path.exists() else {}
     )
 
-    # 1. Model initialization
+    # 1. Model initialization (or strict resumed weight reload)
     t_load0 = time.perf_counter()
-    if model is None:
+    resume_state: dict[str, Any] | None = None
+    if config.resume_from_checkpoint:
+        ckpt_dir = Path(config.resume_from_checkpoint).resolve()
+        weights_file = ckpt_dir / "model.safetensors"
+        state_file = ckpt_dir / "trainer_state.pt"
+        if not weights_file.exists() or not state_file.exists():
+            raise FileNotFoundError(
+                f"Cannot resume from {ckpt_dir}: requires both model.safetensors and trainer_state.pt "
+                "(refusing to load optimizer state onto fresh pretrained weights)."
+            )
+        resume_state = torch.load(state_file, map_location="cpu", weights_only=False)
+        compat = resume_state.get("compat", {})
+        if compat.get("revision") != config.revision:
+            raise ValueError(
+                f"Resume revision mismatch: checkpoint {compat.get('revision')} != {config.revision}"
+            )
+        if bool(compat.get("fp16")) != bool(config.fp16):
+            raise ValueError(
+                f"Resume precision mismatch: checkpoint fp16={compat.get('fp16')} != {config.fp16}"
+            )
+        if compat.get("train_subset") != config.train_subset:
+            raise ValueError(
+                f"Resume subset mismatch: checkpoint {compat.get('train_subset')} != {config.train_subset}"
+            )
+        if dataset_fingerprints and compat.get("train_parquet_sha256") != dataset_fingerprints.get("train_parquet_sha256"):
+            raise ValueError("Resume train.parquet SHA-256 fingerprint mismatch.")
+
+        model, loaded_info = initialize_distilbert_token_classifier(
+            model_name_or_path=str(ckpt_dir),
+            revision=config.revision,
+            local_files_only=True,
+        )
+    elif model is None:
         model, loaded_info = initialize_distilbert_token_classifier(
             model_name_or_path=config.model_name_or_path,
             revision=config.revision,
@@ -466,20 +895,25 @@ def train_distilbert_pii(
             }
         )
     model.to(device)
+    _sync_device(device)
     model_load_seconds = round(time.perf_counter() - t_load0, 3)
 
-    # 2. Datasets and dynamic collation
+    # 2. Datasets and dynamic collation (with strict max_length enforcement)
     train_ds = load_pii_window_dataset(
         split="train",
         subset=config.train_subset,
         data_dir=data_dir,
         max_docs=config.max_train_docs,
+        max_length=config.max_length,
+        vocab_size=loaded_info.get("vocab_size", 28996),
     )
     val_ds = load_pii_window_dataset(
         split="validation",
         subset=config.val_subset,
         data_dir=data_dir,
         max_docs=config.max_val_docs,
+        max_length=config.max_length,
+        vocab_size=loaded_info.get("vocab_size", 28996),
     )
     val_gt_map = load_validation_ground_truth(data_dir=data_dir, document_ids=val_ds.document_ids)
 
@@ -530,33 +964,52 @@ def train_distilbert_pii(
     scheduler = get_linear_schedule_with_warmup(
         optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_opt_steps
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=(use_fp16 and device.type == "cuda"))
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
-    start_step = 0
+    global_step = 0
+    start_epoch = 1
+    skip_batches_in_start_epoch = 0
     best_micro_f1 = -1.0
     best_val_loss = float("inf")
     no_improve_evals = 0
     history: list[dict[str, Any]] = []
+    skipped_overflow_updates = 0
+    skipped_zero_sup_updates = 0
+    consecutive_overflows = 0
 
-    if config.resume_from_checkpoint:
-        ckpt_dir = Path(config.resume_from_checkpoint)
-        opt_p = ckpt_dir / "optimizer_state.pt"
-        if opt_p.exists():
-            state = torch.load(opt_p, map_location=device, weights_only=True)
-            optimizer.load_state_dict(state["optimizer"])
-            scheduler.load_state_dict(state["scheduler"])
-            start_step = int(state.get("global_step", 0))
-            best_micro_f1 = float(state.get("best_micro_f1", -1.0))
-            best_val_loss = float(state.get("best_val_loss", float("inf")))
+    if resume_state is not None:
+        optimizer.load_state_dict(resume_state["optimizer"])
+        scheduler.load_state_dict(resume_state["scheduler"])
+        scaler.load_state_dict(resume_state["scaler"])
+        global_step = int(resume_state["global_step"])
+        start_epoch = int(resume_state["epoch"])
+        skip_batches_in_start_epoch = int(resume_state.get("batch_in_epoch", 0))
+        if skip_batches_in_start_epoch >= len(train_loader):
+            start_epoch += 1
+            skip_batches_in_start_epoch = 0
+        best_micro_f1 = float(resume_state["best_micro_f1"])
+        best_val_loss = float(resume_state["best_val_loss"])
+        no_improve_evals = int(resume_state["no_improve_evals"])
+        history = list(resume_state.get("history", []))
+        skipped_overflow_updates = int(resume_state.get("skipped_overflow_updates", 0))
+        if "rng_python" in resume_state:
+            random.setstate(resume_state["rng_python"])
+        if "rng_numpy" in resume_state:
+            np.random.set_state(resume_state["rng_numpy"])
+        if "rng_torch_cpu" in resume_state:
+            torch.set_rng_state(resume_state["rng_torch_cpu"])
+        if device.type == "cuda" and "rng_torch_cuda" in resume_state:
+            torch.cuda.set_rng_state_all(resume_state["rng_torch_cuda"])
 
-    # Track reference parameter snapshot to verify real updates in smoke/unit tests
     first_trainable = next((p.detach().clone() for p in model.parameters() if p.requires_grad), None)
 
-    global_step = start_step
     fwd_total_sec = 0.0
     bwd_total_sec = 0.0
     opt_total_sec = 0.0
+    val_total_sec = 0.0
+    ckpt_write_total_sec = 0.0
     step_times: list[float] = []
+    grad_norms: list[float] = []
     tokens_processed = 0
     windows_processed = 0
     best_metrics: dict[str, Any] | None = None
@@ -567,8 +1020,14 @@ def train_distilbert_pii(
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    # Initial step-0 baseline validation loss & metrics cleanly logged before optimization
+    initial_metrics = evaluate_model_on_validation(
+        model=model, val_loader=val_loader, val_gt_map=val_gt_map, device=device, use_fp16=use_fp16
+    )
+    val_total_sec += float(initial_metrics["eval_seconds"])
+
     max_epochs = int(math.ceil(config.num_epochs))
-    for epoch in range(1, max_epochs + 1):
+    for epoch in range(start_epoch, max_epochs + 1):
         if global_step >= total_opt_steps or early_stopped:
             break
         model.train()
@@ -576,73 +1035,70 @@ def train_distilbert_pii(
         epoch_sup_tokens = 0
         accum_buf: list[dict[str, Any]] = []
 
-        for batch in train_loader:
+        for b_idx, batch in enumerate(train_loader, 1):
+            if epoch == start_epoch and b_idx <= skip_batches_in_start_epoch:
+                continue
             if global_step >= total_opt_steps or early_stopped:
                 break
             accum_buf.append(batch)
-            if len(accum_buf) < grad_accum and (
-                len(accum_buf) + batches_per_epoch * 0 < len(train_loader)
-            ):
-                # Wait until grad_accum microbatches collected; handle tail below
-                if len(accum_buf) < grad_accum:
-                    pass
-            # Flush when full window or step cap reached
-            is_last_batch_of_epoch = False  # handled cleanly post-loop
             if len(accum_buf) < grad_accum:
                 continue
 
-            optimizer.zero_grad(set_to_none=True)
-            t_s0 = time.perf_counter()
-            step_loss, sup_toks, f_s, b_s = run_microbatch_accumulation_step(
+            res = _execute_accumulated_optimizer_step(
                 model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
                 accum_batches=accum_buf,
                 device=device,
                 use_fp16=use_fp16,
-                scaler=scaler,
+                max_grad_norm=config.max_grad_norm,
+                consecutive_overflows=consecutive_overflows,
+                max_consecutive_overflows=config.max_consecutive_overflows,
             )
-            t_o0 = time.perf_counter()
-            if scaler.is_enabled():
-                scaler.unscale_(optimizer)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm))
-            if not math.isfinite(grad_norm):
-                raise FloatingPointError(f"Non-finite gradient norm detected at step {global_step}: {grad_norm}")
-            if scaler.is_enabled():
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            scheduler.step()
-            o_s = time.perf_counter() - t_o0
+            consecutive_overflows = res["consecutive_overflows"]
+            fwd_total_sec += res["fwd_sec"]
+            bwd_total_sec += res["bwd_sec"]
+            opt_total_sec += res["opt_sec"]
+            accum_buf.clear()
+
+            if not res["step_succeeded"]:
+                if res["skip_reason"] == "amp_overflow_recovered":
+                    skipped_overflow_updates += 1
+                elif res["skip_reason"] == "zero_supervision":
+                    skipped_zero_sup_updates += 1
+                continue
 
             global_step += 1
-            fwd_total_sec += f_s
-            bwd_total_sec += b_s
-            opt_total_sec += o_s
-            step_times.append(time.perf_counter() - t_s0)
-            windows_processed += sum(int(mb["input_ids"].shape[0]) for mb in accum_buf)
-            tokens_processed += sup_toks
-            epoch_loss_weighted += step_loss * sup_toks
-            epoch_sup_tokens += sup_toks
-            accum_buf.clear()
+            step_times.append(res["step_sec"])
+            grad_norms.append(res["grad_norm"])
+            windows_processed += res["windows_count"]
+            tokens_processed += res["sup_tokens"]
+            epoch_loss_weighted += res["step_loss"] * res["sup_tokens"]
+            epoch_sup_tokens += res["sup_tokens"]
 
             if config.eval_every_n_steps and global_step % config.eval_every_n_steps == 0 and global_step < total_opt_steps:
                 ev_metrics = evaluate_model_on_validation(
                     model=model, val_loader=val_loader, val_gt_map=val_gt_map, device=device, use_fp16=use_fp16
                 )
+                val_total_sec += float(ev_metrics["eval_seconds"])
                 cur_f1 = float(ev_metrics["overall"]["micro_f1"])
                 cur_vloss = float(ev_metrics["validation_loss"])
                 history.append(
                     {
                         "epoch": epoch,
                         "step": global_step,
-                        "train_loss": round(step_loss, 6),
+                        "train_loss": round(res["step_loss"], 6),
                         "validation_loss": cur_vloss,
                         "micro_f1": cur_f1,
                         "macro_f1": float(ev_metrics["overall"]["macro_f1"]),
+                        "precision": float(ev_metrics["overall"]["precision"]),
+                        "recall": float(ev_metrics["overall"]["recall"]),
+                        "predicted_o_pct": ev_metrics["bio_decoding"]["predicted_o_pct"],
                         "lr": float(scheduler.get_last_lr()[0]),
                     }
                 )
-                improved = (cur_f1 > best_micro_f1 + config.min_delta_f1) or (
+                improved = (best_metrics is None) or (cur_f1 > best_micro_f1 + config.min_delta_f1) or (
                     abs(cur_f1 - best_micro_f1) <= config.min_delta_f1 and cur_vloss < best_val_loss
                 )
                 if improved:
@@ -650,6 +1106,7 @@ def train_distilbert_pii(
                     best_val_loss = cur_vloss
                     best_metrics = ev_metrics
                     no_improve_evals = 0
+                    t_c0 = time.perf_counter()
                     save_pii_model_bundle(
                         model=model,
                         bundle_dir=best_bundle_dir,
@@ -661,51 +1118,50 @@ def train_distilbert_pii(
                         dataset_fingerprints=dataset_fingerprints,
                         selection_reason=f"Selected at step={global_step}, micro_f1={cur_f1:.6f}, val_loss={cur_vloss:.6f}",
                     )
+                    ckpt_write_total_sec += time.perf_counter() - t_c0
                 else:
                     no_improve_evals += 1
                     if no_improve_evals >= config.early_stopping_patience:
                         early_stopped = True
                 model.train()
 
-        # Flush remaining tail microbatches in epoch if step budget remains
+        # Trailing incomplete accumulation window uses identical _execute_accumulated_optimizer_step logic!
         if accum_buf and global_step < total_opt_steps and not early_stopped:
-            optimizer.zero_grad(set_to_none=True)
-            t_s0 = time.perf_counter()
-            step_loss, sup_toks, f_s, b_s = run_microbatch_accumulation_step(
+            res = _execute_accumulated_optimizer_step(
                 model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
                 accum_batches=accum_buf,
                 device=device,
                 use_fp16=use_fp16,
-                scaler=scaler,
+                max_grad_norm=config.max_grad_norm,
+                consecutive_overflows=consecutive_overflows,
+                max_consecutive_overflows=config.max_consecutive_overflows,
             )
-            t_o0 = time.perf_counter()
-            if scaler.is_enabled():
-                scaler.unscale_(optimizer)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm))
-            if not math.isfinite(grad_norm):
-                raise FloatingPointError(f"Non-finite gradient norm detected at tail step {global_step}")
-            if scaler.is_enabled():
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            scheduler.step()
-            o_s = time.perf_counter() - t_o0
-            global_step += 1
-            fwd_total_sec += f_s
-            bwd_total_sec += b_s
-            opt_total_sec += o_s
-            step_times.append(time.perf_counter() - t_s0)
-            windows_processed += sum(int(mb["input_ids"].shape[0]) for mb in accum_buf)
-            tokens_processed += sup_toks
-            epoch_loss_weighted += step_loss * sup_toks
-            epoch_sup_tokens += sup_toks
+            consecutive_overflows = res["consecutive_overflows"]
+            fwd_total_sec += res["fwd_sec"]
+            bwd_total_sec += res["bwd_sec"]
+            opt_total_sec += res["opt_sec"]
             accum_buf.clear()
+            if res["step_succeeded"]:
+                global_step += 1
+                step_times.append(res["step_sec"])
+                grad_norms.append(res["grad_norm"])
+                windows_processed += res["windows_count"]
+                tokens_processed += res["sup_tokens"]
+                epoch_loss_weighted += res["step_loss"] * res["sup_tokens"]
+                epoch_sup_tokens += res["sup_tokens"]
+            elif res["skip_reason"] == "amp_overflow_recovered":
+                skipped_overflow_updates += 1
+            elif res["skip_reason"] == "zero_supervision":
+                skipped_zero_sup_updates += 1
 
         # Epoch-end validation evaluation
         ev_metrics = evaluate_model_on_validation(
             model=model, val_loader=val_loader, val_gt_map=val_gt_map, device=device, use_fp16=use_fp16
         )
+        val_total_sec += float(ev_metrics["eval_seconds"])
         ep_train_loss = (epoch_loss_weighted / epoch_sup_tokens) if epoch_sup_tokens > 0 else 0.0
         cur_f1 = float(ev_metrics["overall"]["micro_f1"])
         cur_vloss = float(ev_metrics["validation_loss"])
@@ -717,6 +1173,9 @@ def train_distilbert_pii(
                 "validation_loss": cur_vloss,
                 "micro_f1": cur_f1,
                 "macro_f1": float(ev_metrics["overall"]["macro_f1"]),
+                "precision": float(ev_metrics["overall"]["precision"]),
+                "recall": float(ev_metrics["overall"]["recall"]),
+                "predicted_o_pct": ev_metrics["bio_decoding"]["predicted_o_pct"],
                 "lr": float(scheduler.get_last_lr()[0]),
             }
         )
@@ -728,6 +1187,7 @@ def train_distilbert_pii(
             best_val_loss = cur_vloss
             best_metrics = ev_metrics
             no_improve_evals = 0
+            t_c0 = time.perf_counter()
             save_pii_model_bundle(
                 model=model,
                 bundle_dir=best_bundle_dir,
@@ -739,25 +1199,34 @@ def train_distilbert_pii(
                 dataset_fingerprints=dataset_fingerprints,
                 selection_reason=f"Selected at epoch={epoch}, step={global_step}, micro_f1={cur_f1:.6f}, val_loss={cur_vloss:.6f}",
             )
+            ckpt_write_total_sec += time.perf_counter() - t_c0
         else:
             no_improve_evals += 1
             if no_improve_evals >= config.early_stopping_patience:
                 early_stopped = True
 
         if config.save_optimizer_state:
-            resume_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(resume_dir), safe_serialization=True)
-            torch.save(
-                {
-                    "optimizer": optimizer.state_dict(),
-                    "scheduler": scheduler.state_dict(),
+            t_c0 = time.perf_counter()
+            _save_resume_checkpoint(
+                resume_dir=resume_dir,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                config=config,
+                dataset_fingerprints=dataset_fingerprints,
+                state_payload={
                     "global_step": global_step,
                     "epoch": epoch,
+                    "batch_in_epoch": len(train_loader),
                     "best_micro_f1": best_micro_f1,
                     "best_val_loss": best_val_loss,
+                    "no_improve_evals": no_improve_evals,
+                    "history": history,
+                    "skipped_overflow_updates": skipped_overflow_updates,
                 },
-                resume_dir / "optimizer_state.pt",
             )
+            ckpt_write_total_sec += time.perf_counter() - t_c0
 
     params_changed = False
     if first_trainable is not None:
@@ -775,22 +1244,36 @@ def train_distilbert_pii(
 
     total_runtime = round(time.perf_counter() - t_total_start, 3)
     train_compute_sec = fwd_total_sec + bwd_total_sec + opt_total_sec
+    grad_norm_stats = {
+        "min": round(min(grad_norms), 4) if grad_norms else 0.0,
+        "mean": round(sum(grad_norms) / len(grad_norms), 4) if grad_norms else 0.0,
+        "max": round(max(grad_norms), 4) if grad_norms else 0.0,
+    }
     summary = {
         "device": str(device),
         "use_fp16": use_fp16,
+        "precision": "fp16_amp" if use_fp16 else "fp32",
         "model_info": loaded_info,
         "model_load_seconds": model_load_seconds,
         "train_documents": len(train_ds.document_ids),
         "train_windows": len(train_ds),
         "val_documents": len(val_ds.document_ids),
         "val_windows": len(val_ds),
+        "planned_steps": total_opt_steps,
         "global_steps": global_step,
+        "skipped_overflow_updates": skipped_overflow_updates,
+        "skipped_zero_sup_updates": skipped_zero_sup_updates,
         "early_stopped": early_stopped,
         "parameters_updated": params_changed,
+        "grad_norm_stats": grad_norm_stats,
+        "initial_validation_loss": initial_metrics["validation_loss"],
         "timing": {
             "forward_seconds": round(fwd_total_sec, 3),
             "backward_seconds": round(bwd_total_sec, 3),
             "optimizer_step_seconds": round(opt_total_sec, 3),
+            "train_compute_seconds": round(train_compute_sec, 3),
+            "validation_seconds": round(val_total_sec, 3),
+            "checkpoint_write_seconds": round(ckpt_write_total_sec, 3),
             "avg_step_seconds": round(sum(step_times) / max(1, len(step_times)), 3),
             "windows_per_second": round(windows_processed / max(1e-6, train_compute_sec), 3),
             "supervised_tokens_per_second": round(tokens_processed / max(1e-6, train_compute_sec), 1),

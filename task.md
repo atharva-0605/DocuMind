@@ -21,7 +21,7 @@
 - [x] Phase 2.1: Project initialization, entity schema and dataset research.
 - [x] Phase 2.2: Dataset acquisition and organization.
 - [x] Phase 2.3: Data preprocessing, tokenization and label alignment.
-- [ ] Phase 2.4: Baseline development and DistilBERT fine-tuning *(TRAINING READY — Infrastructure & local CPU smoke verification complete; Colab GPU training pending)*.
+- [ ] Phase 2.4: Baseline development and DistilBERT fine-tuning *(PHASE 2.4 — CORRECTED TRAINING PIPELINE READY FOR GPU VERIFICATION)*.
 - [ ] Phase 2.5: Model evaluation and reliability improvement.
 - [ ] Phase 2.6: Sensitive information masking and redaction.
 - [ ] Phase 2.7: FastAPI integration, testing and documentation.

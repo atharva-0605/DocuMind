@@ -1,9 +1,9 @@
 # DocuSafe AI — Stage 2, Phase 2.4: PII Baseline & DistilBERT Training Infrastructure
 
-**Phase Status:** **TRAINING READY (`PHASE 2.4 — GPU TRAINING PENDING`)**  
+**Phase Status:** **PHASE 2.4 — CORRECTED TRAINING PIPELINE READY FOR GPU VERIFICATION**  
 **Modules Added:** [baseline.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/baseline.py), [dataset.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/dataset.py), [losses.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/losses.py), [metrics.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/metrics.py), [train.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/train.py), [export_training_bundle.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/export_training_bundle.py)  
-**Colab GPU Notebook:** [DocuSafe_PII_Training.ipynb](file:///c:/Users/DELL/Desktop/RAG%20Project/notebooks/DocuSafe_PII_Training.ipynb)  
-**Colab Bundle Outside Git:** `E:/DocuSafe_PII_Data/external/colab_training_bundle.zip` (`34.06 MiB`, SHA-256 `3e59594b119d9e98fc60d816c256ce74b4a157552d1ab4e680b4d499aed33fd9`)  
+**Colab GPU Notebook:** [DocuSafe_PII_Training.ipynb](file:///c:/Users/DELL/Desktop/RAG%20Project/notebooks/DocuSafe_PII_Training.ipynb) (`42,175` B, SHA-256 `21e1a760cb618a03c6a68029a9ca68966c745ff3bfc2055be8eb37243f20df88`)  
+**Colab Bundle Outside Git:** `E:/DocuSafe_PII_Data/external/colab_training_bundle.zip` (`34.07 MiB`, `28` files, SHA-256 `abb30a418dc4519174a3d8b25850db8767682d4adb02bf3cd6eebec006f931c7`)  
 
 ---
 
@@ -67,6 +67,27 @@ Executed locally on CPU (`i5-7200U`, `cpu_threads=2`, `torch==2.15.0+cpu`, `tran
 
 ---
 
-## 5. Pending GPU Training Stages (Stages B, C, D)
+## 5. GPU Failure Root Cause, Zero-F1 Investigation & Pipeline Corrections
 
-GPU fine-tuning (`Stage B` smoke on `300/60`, `Stage C` representative on `5,000/900` + full `3,464` validation eval, optional `Stage D` full `19,943/3,464`) **has NOT yet been executed** because no local CUDA GPU is available (`0.567 windows/s` CPU rate would require `~10 hours` for representative `3` epochs and `~40 hours` for full `3` epochs). Follow [pii_colab_training_guide.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_colab_training_guide.md) to execute [DocuSafe_PII_Training.ipynb](file:///c:/Users/DELL/Desktop/RAG%20Project/notebooks/DocuSafe_PII_Training.ipynb) on Google Colab T4 GPU.
+### 5.1 Original T4 GPU FP16 Failure vs Verified FP32 Run
+- **Original Error (Cell 8):** `FloatingPointError: Non-finite gradient norm detected at step 0: inf` inside [train.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/train.py). `scaler.unscale_(optimizer)` was already called before gradient inspection, **but** `train.py` raised `FloatingPointError` unconditionally before `scaler.step(optimizer)` and `scaler.update()` could detect the initial `65536.0` scale overflow, skip the invalid step cleanly, and back off the loss scale.
+- **Confirmed T4 FP32 Workaround Results (User Executed):** Switching Cell 8 to `fp16=False` completed 2 epochs of the 300-doc / 60-val smoke subset cleanly (`128.39 s`, `35.223 windows/s`, `7,242.1 tokens/s`, `0.652 s/step`, `2,676.18 MB` peak allocated / `3,044 MB` peak reserved VRAM), returning `micro-F1 = 0.0`.
+- **Pipeline Fix Applied:** Default precision across notebook Cells 1–14 and `PIITrainingConfig` is now **FP32 (`fp16=False`)**; optional FP16 AMP recovery was fixed via unified `_execute_accumulated_optimizer_step(...)` (skips overflowed updates cleanly, halves `GradScaler` scale without stepping `scheduler` or `global_step`, and aborts cleanly after `max_consecutive_overflows=8`).
+
+### 5.2 Systematic Zero Micro-F1 Investigation (Controlled Local Diagnostic)
+- Audited `smoke` token distribution: **`92.87%`** of supervised tokens (`79,813 / 85,944`) belong to class `'O'`. Over only `2` epochs (`54` steps at `eff_batch=16`, `10%` warmup) with `lr=2e-5`, early optimization collapses onto `'O'` predictions before breaking into minority entity spans.
+- **Controlled 12-Document Positive Overfit Test (Local CPU, FP32, `lr=5e-5`, `8` epochs / `40` steps):**
+  - Epoch 1 (`5` steps, `%O = 100.0%`, `micro-F1 = 0.0`) -> Epoch 4 (`20` steps, `micro-F1 = 0.0278`, `2 TP`) -> Epoch 5 (`25` steps, `micro-F1 = 0.4172`, `34 TP`) -> **Epoch 8 (`40` steps, `micro-F1 = 0.7299`, `50 / 65 TP`, `loss = 0.1324`)**.
+- **Conclusion:** Partial-label loss, DistilBERT gradients, window midpoint aggregation, and entity reconstruction work end-to-end; zero `micro-F1` on 2-epoch smoke resulted from insufficient optimization steps under `'O'` dominance. Added an automated training-only overfit diagnostic and progression gate (`SMOKE_GATE_PASSED`) in Cell 8.
+
+### 5.3 Hardening Fixes Across Modules & Notebook
+- [losses.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/losses.py): Validated bitmask range & binary supervision masks, checked finite supervised logits, and neutralized `inf * 0.0 -> NaN` on empty-supervision microbatches.
+- [dataset.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/dataset.py): Enforced Parquet column/doc-ID completeness, window index completeness (`0..num_windows-1`), offset/token invariants, and strict failure on oversized windows (`> 384`, zero silent truncation).
+- [metrics.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/metrics.py): Fixed `overlaps_any_gold` so wrong-label spans touching adjacent unsupported tokens stay penalized as `FP`, enforced complete validation doc coverage, and exposed BIO/`% O` prediction telemetry.
+- [train.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/train.py): Unified normal/tail step handling, skipped zero-supervision steps cleanly (no unintended AdamW weight decay), fixed full validated checkpoint resumption (`model.safetensors` + `trainer_state.pt` with revision/precision/subset/fingerprint checks), and isolated training-only vs validation/checkpoint runtime estimation.
+
+---
+
+## 6. Pending GPU Execution (Stages B, C, D)
+
+GPU fine-tuning (`Stage B` diagnostic + FP32 smoke `300/60`, `Stage C` representative `5,000/900` + full `3,464` validation eval, optional `Stage D` full `19,943/3,464` defaulting `RUN_FULL_TRAINING = False`) awaits fresh execution by the user on Google Colab T4 GPU following [pii_colab_training_guide.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_colab_training_guide.md).

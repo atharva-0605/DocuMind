@@ -1,13 +1,14 @@
 """Model-ready Parquet dataset loading and dynamic batch collation for Stage 2 PII training.
 
 Supports loading 'train' and 'validation' splits and deterministic coverage-aware subsets
-('smoke', 'representative', 'full') from E:/DocuSafe_PII_Data/processed/ without loading
-or exposing any frozen independent test partition or passing metadata into model features.
+('smoke', 'representative', 'full') from E:/DocuSafe_PII_Data/processed/ with strict validation
+of columns, completeness, BIO/bitmask invariants, and explicit failure on oversized windows.
 """
 
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -16,25 +17,23 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset
 
-from ml.pii.alignment import IGNORE_LABEL_ID
+from ml.pii.alignment import ALL_CANONICAL_ALLOWED_MASK, IGNORE_LABEL_ID, NUM_BIO_LABELS
 from ml.pii.config import DEFAULT_PII_MAX_SEQ_LENGTH, PII_DATA_DIR
 
 ALLOWED_TRAIN_VAL_SPLITS: frozenset[str] = frozenset(("train", "validation"))
 SUPPORTED_SUBSETS: frozenset[str] = frozenset(("smoke", "representative", "full"))
 
-_MODEL_LOAD_COLUMNS: tuple[str, ...] = (
+_REQUIRED_PARQUET_COLUMNS: tuple[str, ...] = (
     "window_id",
     "document_id",
     "split",
     "source_key",
     "is_negative",
-    "negative_supervision_type",
     "window_index",
     "num_windows",
     "sequence_length",
     "content_start_token",
     "content_end_token",
-    "missing_categories",
     "input_ids",
     "attention_mask",
     "bio_labels",
@@ -43,6 +42,10 @@ _MODEL_LOAD_COLUMNS: tuple[str, ...] = (
     "token_char_starts",
     "token_char_ends",
     "doc_token_indices",
+)
+_OPTIONAL_PARQUET_COLUMNS: tuple[str, ...] = (
+    "negative_supervision_type",
+    "missing_categories",
 )
 
 
@@ -93,6 +96,65 @@ class PIIWindowDataset(Dataset):
         return seen
 
 
+def _validate_window_record(
+    r: Mapping[str, Any],
+    *,
+    expected_split: str,
+    max_length: int,
+    vocab_size: int | None,
+) -> None:
+    if str(r["split"]) != expected_split:
+        raise ValueError(f"Row split mismatch: expected {expected_split!r}, got {r['split']!r}")
+
+    seq_len = int(r["sequence_length"])
+    if seq_len <= 0 or seq_len > max_length:
+        raise ValueError(
+            f"Window {r['window_id']} invalid sequence_length={seq_len} (allowed 1..{max_length})."
+        )
+
+    ids = r["input_ids"]
+    attn = r["attention_mask"]
+    bio = r["bio_labels"]
+    sup = r["supervision_mask"]
+    allow = r["allowed_label_masks"]
+    ch_st = r["token_char_starts"]
+    ch_en = r["token_char_ends"]
+    d_idx = r["doc_token_indices"]
+
+    for name, arr in (
+        ("input_ids", ids),
+        ("attention_mask", attn),
+        ("bio_labels", bio),
+        ("supervision_mask", sup),
+        ("allowed_label_masks", allow),
+        ("token_char_starts", ch_st),
+        ("token_char_ends", ch_en),
+        ("doc_token_indices", d_idx),
+    ):
+        if len(arr) != seq_len:
+            raise ValueError(
+                f"Window {r['window_id']} length mismatch in {name}: {len(arr)} != {seq_len}"
+            )
+
+    if any(int(tid) < 0 or (vocab_size is not None and int(tid) >= vocab_size) for tid in ids):
+        raise ValueError(f"Window {r['window_id']} contains invalid token ID.")
+
+    for b_val, s_val, a_val, cs, ce in zip(bio, sup, allow, ch_st, ch_en):
+        bi, si, ai = int(b_val), int(s_val), int(a_val)
+        if si not in (0, 1):
+            raise ValueError(f"Window {r['window_id']} invalid supervision_mask={si}")
+        if ai < 0 or ai > ALL_CANONICAL_ALLOWED_MASK:
+            raise ValueError(f"Window {r['window_id']} invalid allowed_label_mask={ai}")
+        if bi != IGNORE_LABEL_ID and (bi < 0 or bi >= NUM_BIO_LABELS):
+            raise ValueError(f"Window {r['window_id']} invalid bio_label={bi}")
+        if bi == IGNORE_LABEL_ID and (si != 0 or ai != 0):
+            raise ValueError(f"Window {r['window_id']} ignored token must have sup=0 and allow=0")
+        if bi >= 0 and (si != 1 or ai == 0 or not ((ai >> bi) & 1)):
+            raise ValueError(f"Window {r['window_id']} supervised token mask inconsistency")
+        if int(cs) < 0 or int(ce) < int(cs):
+            raise ValueError(f"Window {r['window_id']} invalid char offsets ({cs}, {ce})")
+
+
 def load_pii_window_dataset(
     *,
     split: str,
@@ -100,8 +162,11 @@ def load_pii_window_dataset(
     data_dir: Path | None = None,
     max_docs: int | None = None,
     document_ids: Sequence[str] | None = None,
+    max_length: int = DEFAULT_PII_MAX_SEQ_LENGTH,
+    vocab_size: int | None = 28996,
+    validate_records: bool = True,
 ) -> PIIWindowDataset:
-    """Load preprocessed window rows from Parquet with bounded memory and strict split guard."""
+    """Load preprocessed window rows from Parquet with strict integrity & completeness guards."""
     if split not in ALLOWED_TRAIN_VAL_SPLITS:
         raise ValueError(
             f"Refusing to load non-development split {split!r}; test splits are frozen for Phase 2.5."
@@ -114,6 +179,8 @@ def load_pii_window_dataset(
 
     if document_ids is not None:
         target_ids_ordered = [str(d) for d in document_ids]
+        if len(target_ids_ordered) != len(set(target_ids_ordered)):
+            raise ValueError("Duplicate document_ids passed to load_pii_window_dataset.")
     else:
         target_ids_ordered = load_subset_document_ids(split=split, subset=subset, data_dir=root)
 
@@ -122,24 +189,69 @@ def load_pii_window_dataset(
             raise ValueError(f"max_docs must be positive, got {max_docs}")
         target_ids_ordered = target_ids_ordered[:max_docs]
 
-    allowed_doc_set = set(target_ids_ordered)
-    pf = pq.ParquetFile(parquet_path)
-    rows: list[dict[str, Any]] = []
-    available_cols = [c for c in _MODEL_LOAD_COLUMNS if c in pf.schema_arrow.names]
+    if not target_ids_ordered:
+        raise ValueError(f"Requested {split}/{subset} dataset has 0 document IDs.")
 
-    for batch in pf.iter_batches(batch_size=2048, columns=available_cols):
+    pf = pq.ParquetFile(parquet_path)
+    schema_cols = set(pf.schema_arrow.names)
+    missing_cols = [c for c in _REQUIRED_PARQUET_COLUMNS if c not in schema_cols]
+    if missing_cols:
+        raise ValueError(f"Parquet {parquet_path} missing required columns: {missing_cols}")
+
+    load_cols = list(_REQUIRED_PARQUET_COLUMNS) + [
+        c for c in _OPTIONAL_PARQUET_COLUMNS if c in schema_cols
+    ]
+    allowed_doc_set = set(target_ids_ordered)
+    rows: list[dict[str, Any]] = []
+    seen_window_ids: set[str] = set()
+    doc_windows_seen: dict[str, list[tuple[int, int]]] = defaultdict(list)
+
+    for batch in pf.iter_batches(batch_size=2048, columns=load_cols):
         for r in batch.to_pylist():
-            if str(r.get("split", split)) != split:
-                raise ValueError(f"Row split mismatch inside {parquet_path}: {r.get('split')!r}")
-            if str(r["document_id"]) in allowed_doc_set:
-                rows.append(r)
+            did = str(r["document_id"])
+            if did not in allowed_doc_set:
+                continue
+            wid = str(r["window_id"])
+            if wid in seen_window_ids:
+                raise ValueError(f"Duplicate window_id encountered in {parquet_path}: {wid}")
+            seen_window_ids.add(wid)
+            if validate_records:
+                _validate_window_record(
+                    r,
+                    expected_split=split,
+                    max_length=max_length,
+                    vocab_size=vocab_size,
+                )
+            doc_windows_seen[did].append((int(r["window_index"]), int(r["num_windows"])))
+            rows.append(r)
+
+    if not rows:
+        raise ValueError(f"Loaded dataset {split}/{subset} is empty.")
+
+    missing_docs = allowed_doc_set - set(doc_windows_seen.keys())
+    if missing_docs:
+        sample = sorted(missing_docs)[:5]
+        raise ValueError(
+            f"Missing {len(missing_docs)} requested document_id(s) in {parquet_path}, e.g. {sample}"
+        )
+
+    for did, wlist in doc_windows_seen.items():
+        num_wins_vals = {nw for _, nw in wlist}
+        if len(num_wins_vals) != 1:
+            raise ValueError(f"Inconsistent num_windows values for {did}: {num_wins_vals}")
+        expected_nw = next(iter(num_wins_vals))
+        indices = sorted(wi for wi, _ in wlist)
+        if indices != list(range(expected_nw)):
+            raise ValueError(
+                f"Incomplete window coverage for document {did}: got {indices}, expected 0..{expected_nw - 1}"
+            )
 
     return PIIWindowDataset(rows)
 
 
 @dataclass
 class PIIDynamicCollator:
-    """Dynamically pad window batches up to longest item (or multiple of 8), keeping metadata separate."""
+    """Dynamically pad window batches up to longest item (or multiple of 8), failing on oversized inputs."""
 
     pad_token_id: int = 0
     max_length: int = DEFAULT_PII_MAX_SEQ_LENGTH
@@ -151,7 +263,14 @@ class PIIDynamicCollator:
             raise ValueError("Cannot collate an empty batch.")
 
         raw_max = max(len(f["input_ids"]) for f in features)
-        target_len = min(self.max_length, raw_max)
+        if raw_max <= 0:
+            raise ValueError(f"Invalid empty sequence length in batch: {raw_max}")
+        if raw_max > self.max_length:
+            raise ValueError(
+                f"Oversized window sequence detected in batch: length={raw_max} exceeds max_length={self.max_length}."
+            )
+
+        target_len = raw_max
         if self.pad_to_multiple_of is not None and self.pad_to_multiple_of > 1:
             mult = self.pad_to_multiple_of
             rounded = ((target_len + mult - 1) // mult) * mult
@@ -168,16 +287,19 @@ class PIIDynamicCollator:
         metadata: list[dict[str, Any]] = []
         for i, feat in enumerate(features):
             ids = feat["input_ids"]
-            seq_len = min(len(ids), target_len)
-            sequence_lengths[i] = seq_len
+            seq_len = len(ids)
+            for name in ("attention_mask", "bio_labels", "supervision_mask", "allowed_label_masks"):
+                if len(feat[name]) != seq_len:
+                    raise ValueError(
+                        f"Feature array mismatch for {feat.get('window_id')}: {name} len={len(feat[name])} != {seq_len}"
+                    )
 
-            input_ids[i, :seq_len] = torch.tensor(ids[:seq_len], dtype=torch.long)
-            attention_mask[i, :seq_len] = torch.tensor(feat["attention_mask"][:seq_len], dtype=torch.long)
-            bio_labels[i, :seq_len] = torch.tensor(feat["bio_labels"][:seq_len], dtype=torch.long)
-            supervision_mask[i, :seq_len] = torch.tensor(feat["supervision_mask"][:seq_len], dtype=torch.long)
-            allowed_label_masks[i, :seq_len] = torch.tensor(
-                feat["allowed_label_masks"][:seq_len], dtype=torch.long
-            )
+            sequence_lengths[i] = seq_len
+            input_ids[i, :seq_len] = torch.tensor(ids, dtype=torch.long)
+            attention_mask[i, :seq_len] = torch.tensor(feat["attention_mask"], dtype=torch.long)
+            bio_labels[i, :seq_len] = torch.tensor(feat["bio_labels"], dtype=torch.long)
+            supervision_mask[i, :seq_len] = torch.tensor(feat["supervision_mask"], dtype=torch.long)
+            allowed_label_masks[i, :seq_len] = torch.tensor(feat["allowed_label_masks"], dtype=torch.long)
 
             if self.include_metadata:
                 metadata.append(

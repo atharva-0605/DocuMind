@@ -1,61 +1,57 @@
 # DocuSafe AI — Stage 2 PII Training Guide (Google Colab GPU)
 
-This guide explains how to fine-tune the `distilbert/distilbert-base-cased` PII token classifier in **Google Colab (free T4 GPU or similar)** using the verified `colab_training_bundle.zip` exported locally by `ml/pii/export_training_bundle.py`.
+This guide explains how to fine-tune `distilbert/distilbert-base-cased` in **Google Colab (T4 GPU)** using the corrected [DocuSafe_PII_Training.ipynb](file:///c:/Users/DELL/Desktop/RAG%20Project/notebooks/DocuSafe_PII_Training.ipynb) notebook and matching `colab_training_bundle.zip` archive.
+
+> **Important:** If you previously uploaded an earlier version of the notebook or bundle, choose **Runtime -> Disconnect and delete runtime** (or clear `/content/`), and upload the freshly generated files below so zero stale Python code or `fp16=True` caches remain.
 
 ---
 
-## 1. Prerequisites & Bundle Verification
+## 1. Verified Files & SHA-256 Checksums
 
-Before starting Colab:
-- Confirm `E:/DocuSafe_PII_Data/external/colab_training_bundle.zip` exists locally (`34.06 MiB`, `26` files, zero raw document text, zero frozen test data, zero credentials).
-- Expected SHA-256 (verified in `E:/DocuSafe_PII_Data/reports/colab_training_bundle_report.json`):
-  `3e59594b119d9e98fc60d816c256ce74b4a157552d1ab4e680b4d499aed33fd9`
-
----
-
-## 2. Opening Colab & Enabling a GPU Runtime
-
-1. Open [Google Colab](https://colab.research.google.com/) in your browser.
-2. Choose **File -> Upload notebook** and select `notebooks/DocuSafe_PII_Training.ipynb` from your local workspace.
-3. Select **Runtime -> Change runtime type -> Hardware accelerator: T4 GPU** (or available CUDA GPU) -> **Save**.
-4. Run **Cell 1 (GPU Availability Verification)** — verify CUDA is active and VRAM is `>= 14 GiB`. (The notebook deliberately refuses to silently run full training on CPU.)
+- **Colab Notebook:** `notebooks/DocuSafe_PII_Training.ipynb` (`42,175` B, SHA-256 `21e1a760cb618a03c6a68029a9ca68966c745ff3bfc2055be8eb37243f20df88`)
+- **Colab Bundle Outside Git:** `E:/DocuSafe_PII_Data/external/colab_training_bundle.zip` (`34.07 MiB`, `28` files, SHA-256 `abb30a418dc4519174a3d8b25850db8767682d4adb02bf3cd6eebec006f931c7`)
+- **Privacy & Scope Notice:** Zero frozen independent test data (`6,214` docs excluded), zero credentials, and zero raw document text columns are included. Tokenized `input_ids` remain derived strictly from synthetic PII sources (`Nemotron-PII`, `Gretel Finance`) permitted for research training.
 
 ---
 
-## 3. Uploading the Training Bundle & Installing Dependencies
+## 2. Opening a Clean Colab GPU Runtime
 
-1. Run **Cell 2**: Upload `E:/DocuSafe_PII_Data/external/colab_training_bundle.zip` when prompted (or copy it first to `/content/colab_training_bundle.zip`).
-   - Do **NOT** paste GitHub tokens, HF tokens, passwords, or `.env` files into Colab. Public `distilbert/distilbert-base-cased` downloads cleanly without credentials.
-2. Run **Cell 3** to install `requirements-colab.txt` dependencies cleanly.
-3. Run **Cell 4** to verify SHA-256 checksums of `train.parquet`, `validation.parquet`, `training_subset_manifest.json`, and `validation_ground_truth.parquet` (confirms 0 independent test records exist).
-
----
-
-## 4. Initializing DistilBERT & Verifying Partial-Label Loss
-
-1. Run **Cell 5**: Initializes `distilbert/distilbert-base-cased` (`rev 6ea81172465e8b0ad3fddeed32b986cdcdcffcf0`, `trust_remote_code=False`, safetensors) paired with the exact 19-label BIO schema.
-2. Run **Cell 6**: Displays the baseline hyperparameters (`lr=2e-5`, `weight_decay=0.01`, `warmup=0.10`, `grad_clip=1.0`, `batch=8`, `grad_accum=2`, `effective=16`, `fp16=True`, `seed=42`, early stopping patience `2` on validation strict entity micro-F1).
-3. Run **Cell 7**: Executes mathematical self-checks on CUDA for singleton equivalence, Nemotron `PASSPORT` partial-label bitmask (`24577`), zero ignored-token gradient, and empty-supervision safety.
+1. Open [Google Colab](https://colab.research.google.com/), click **File -> Upload notebook**, and upload the updated `notebooks/DocuSafe_PII_Training.ipynb`.
+2. Select **Runtime -> Change runtime type -> T4 GPU -> Save**.
+3. Run **Cell 1** to verify CUDA is active (`torch.cuda.is_available() == True`), check VRAM (`~15 GiB`), and confirm the notebook runs **stable FP32 (`fp16=False`)** by default.
 
 ---
 
-## 5. Stage B -> Stage C -> Stage D Training Execution
+## 3. Uploading Bundle, Preserving CUDA Torch & Checking Data (Cells 2–5)
 
-1. **Stage B — GPU Smoke Test (Cell 8):** Runs on the `smoke` subset (`300` train / `60` validation docs) for `2` epochs, measures real GPU VRAM (`peak_allocated_mb`, `peak_reserved_mb`), throughput (`windows/sec`, `tokens/sec`), and prints a realistic time estimate for Stages C & D.
-2. **Stage C — Representative Fine-Tuning (Cell 9 & Cell 10):**
-   - Cell 9 trains up to `3` epochs on `5,000` train / `900` dev docs, saving the best checkpoint to `/content/models_pii/representative/best_model`.
-   - Cell 10 evaluates that selected representative checkpoint across **all `3,464` validation documents** (`full_validation_metrics.json`) so metrics compare fairly against the deterministic baseline (`3,464` docs) and any full-data candidate.
-3. **Stage D — Optional Full-Data Fine-Tuning (Cell 11):**
-   - Set `RUN_FULL_TRAINING = True` ONLY if Stage C converged cleanly and Colab GPU time remains.
-   - Re-initializes cleanly from the pretrained `distilbert-base-cased` base with `seed=42` (`19,943` train / `3,464` val docs, up to `3` epochs, saving `resume_checkpoint/optimizer_state.pt` after every epoch).
-   - **Resuming Interrupted Training:** If Colab disconnects mid-epoch/mid-run, pass `resume_from_checkpoint='/content/models_pii/full/resume_checkpoint'` in `PIITrainingConfig` rather than restarting from epoch 0.
+1. **Cell 2:** Upload `colab_training_bundle.zip`. Cell 2 verifies exact filename + SHA-256 `abb30a41...`, checks ZipSlip & archive allowlist safety, removes any stale `/content/docusafe_pii_bundle`, sets paths, and clears stale `ml.*` module imports. *(Never paste HF tokens or `.env` files.)*
+2. **Cell 3:** Preserves Colab's working CUDA-enabled `torch` installation (filtering `torch` out before running `pip install` on supporting dependencies), runs `pip check`, and warns cleanly if any binary dependency update requires `Runtime -> Restart session`.
+3. **Cell 4:** Verifies SHA-256 checksums for `train.parquet`, `validation.parquet`, `training_subset_manifest.json`, `validation_ground_truth.parquet`, and all 3 `tokenizer_cache` files, plus exact counts (`19,943`/`27,169` train; `3,464`/`4,692` val), disjoint IDs, subset nesting, and `0` test records.
+4. **Cell 5:** Loads `distilbert/distilbert-base-cased` (`rev 6ea81172465e8b0ad3fddeed32b986cdcdcffcf0`, safetensors, `trust_remote_code=False`, `28,996` vocab, `19` BIO labels), confirms canonical `label2id`/`id2label`, and releases the check model.
 
 ---
 
-## 6. Exporting Checkpoints Back to Local Project
+## 4. Configuration, GPU Numerical Checks & Stage B Smoke Gate (Cells 6–8)
 
-1. Run **Cell 12** to verify `AutoModelForTokenClassification.from_pretrained(..., local_files_only=True)` reloads the selected `safetensors` checkpoint cleanly and plot the real measured loss & F1 curves.
-2. Run **Cell 13–14** to package `colab_trained_pii_artifacts.zip` (weights, configs, tokenizer files, `checksums.json`, `training_summary.json`, `full_validation_metrics.json`, `training_curves.png` — zero optimizer states!) and download it locally.
-3. Locally, extract the trained artifacts into:
-   `C:/Users/DELL/Desktop/RAG Project/models/pii/`
-   (Verify `checksums.json` SHA-256s match before Phase 2.5 independent test evaluation! Do **NOT** commit model weights to Git or modify `models/active_model.json`.)
+1. **Cell 6:** Sets shared **FP32 (`fp16=False`)** policy (`lr=2e-5`, `weight_decay=0.01`, `warmup=0.10`, `grad_clip=1.0`, `batch=8`, `grad_accum=2`, `effective=16`, `num_epochs=3`, `seed=42`). Do NOT toggle `OPTIONAL_ENABLE_FP16 = True` unless testing AMP explicitly.
+2. **Cell 7:** Verifies finite forward loss, finite backward gradients, singleton cross-entropy equivalence, zero ignored-token gradients, Nemotron mask `24577`, zero-supervision safety, gradient accumulation normalization, and GPU parameter updates.
+3. **Cell 8 (Stage B):**
+   - Runs a controlled 16-document positive-entity training overfit diagnostic first (`learning_verified == True`) so model learnability and BIO decoding are confirmed before longer runs.
+   - Runs the `300`-train / `60`-val FP32 GPU smoke run (`num_epochs=2.0`) logging step stats, predicted vs GT BIO distribution, `% O`, entity counts, GPU memory, and realistic Stage C / Stage D runtime ranges.
+   - Blocks Cell 9 unless `SMOKE_GATE_PASSED` is `True`.
+
+---
+
+## 5. Representative Training, Full Validation & Optional Full Training (Cells 9–11)
+
+1. **Cell 9 (Stage C):** Trains from fresh pretrained DistilBERT (`seed=42`, FP32, up to `3` epochs) on `5,000` train / `900` validation docs with early stopping patience `2`.
+2. **Cell 10 (Full Validation):** Evaluates `representative/best_model` under the **same FP32 precision (`use_fp16=BASE_CFG['fp16']`)** on all **`3,464` validation documents** and compares against the deterministic baseline (`88.17%` precision, `26.79%` recall, `41.09%` micro-F1, `49.11%` macro-F1; `PERSON`/`ADDRESS` unsupported).
+3. **Cell 11 (Stage D Optional Full Training):** Defaults `RUN_FULL_TRAINING = False`. Set `RUN_FULL_TRAINING = True` **only** after inspecting Cell 10 metrics and confirming GPU session headroom. Resumption of an interrupted run requires passing the full `resume_checkpoint/` folder (containing both `model.safetensors` and `trainer_state.pt`).
+
+---
+
+## 6. Candidate Selection & Strict Allowlist Artifact Export (Cells 12–14)
+
+1. **Cell 12:** Selects between `representative` and (if run) `full` exclusively on full `3,464`-doc validation metrics (`micro_f1 > 0`, recall, `macro_f1`, `val_loss` tie-breaker), writes `selection_manifest.json`, verifies `safetensors` reload, and plots measured curves.
+2. **Cells 13–14:** Exports only allowlisted files (inference weights, configs, tokenizer, mappings, metrics, comparison, plots, fingerprints, attribution, dependency snapshot, `export_checksums.json`) into `/content/colab_trained_pii_artifacts.zip` — zero optimizer states, smoke/diagnostic artifacts, datasets, or test data.
+3. Extract the downloaded archive locally into `C:/Users/DELL/Desktop/RAG Project/models/pii/`, verify `export_checksums.json`, and stop before Phase 2.5 independent test evaluation.

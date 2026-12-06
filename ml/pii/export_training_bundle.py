@@ -29,6 +29,7 @@ BUNDLE_MODULES: tuple[str, ...] = (
     "ml/pii/schema.py",
     "ml/pii/tokenization.py",
     "ml/pii/alignment.py",
+    "ml/pii/baseline.py",
     "ml/pii/dataset.py",
     "ml/pii/losses.py",
     "ml/pii/metrics.py",
@@ -47,6 +48,7 @@ PROCESSED_FILES: tuple[str, ...] = (
     "processed/tokenizer_cache/vocab.txt",
     "reports/preprocessing_fingerprints.json",
     "reports/source_registry.json",
+    "reports/deterministic_baseline_validation.json",
 )
 
 
@@ -141,7 +143,8 @@ def export_colab_training_bundle(
         "- Stage 1 datasets, Stage 1 models, private documents, credentials, .env files, git history.\n"
         "- All 6,214 independent test documents and annotations (test_in_domain, test_template_heldout,\n"
         "  test_source_heldout / OpenPII-1M, test_indian_stress / Maskara).\n"
-        "- Raw document text columns.\n"
+        "- Raw document text columns (note: tokenized input_ids remain potentially text-reconstructable\n"
+        "  and represent authorized synthetic PII corpora permitted for research training).\n"
     )
 
     inventory: list[dict[str, Any]] = []

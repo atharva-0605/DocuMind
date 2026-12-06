@@ -313,3 +313,214 @@ def test_external_dataset_loader_split_guard_and_colab_bundle() -> None:
         assert not any("test_" in n or "raw/" in n or ".env" in n for n in names)
         manifest = json.loads(zf.read("bundle/bundle_manifest.json").decode("utf-8"))
         assert manifest["zero_test_data_verified"] is True
+        assert "bundle/ml/pii/baseline.py" in names
+        assert "bundle/data/reports/deterministic_baseline_validation.json" in names
+
+
+def test_amp_overflow_recovery_zero_sup_and_fp32_strict_failure() -> None:
+    from ml.pii.train import _execute_accumulated_optimizer_step
+
+    class _TinyMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = torch.nn.Embedding(32, 8)
+            self.head = torch.nn.Linear(8, len(BIO_LABELS))
+
+        def forward(self, input_ids, attention_mask=None):
+            class _O:
+                pass
+            o = _O()
+            o.logits = self.head(self.emb(input_ids))
+            return o
+
+    # 1. Zero-supervision batch: optimizer and scheduler MUST NOT step
+    mod = _TinyMod()
+    before_w = mod.head.weight.detach().clone()
+    opt = torch.optim.AdamW(mod.parameters(), lr=1e-3, weight_decay=0.5)
+    step_calls = 0
+
+    class _Sched:
+        def step(self):
+            nonlocal step_calls
+            step_calls += 1
+
+    class _DisabledScaler:
+        def is_enabled(self):
+            return False
+
+    zero_mb = {
+        "input_ids": torch.tensor([[1, 2]]),
+        "attention_mask": torch.tensor([[1, 1]]),
+        "allowed_label_masks": torch.tensor([[0, 0]]),
+        "supervision_mask": torch.tensor([[0, 0]]),
+    }
+    res0 = _execute_accumulated_optimizer_step(
+        model=mod, optimizer=opt, scheduler=_Sched(), scaler=_DisabledScaler(),
+        accum_batches=[zero_mb], device=torch.device("cpu"), use_fp16=False,
+        max_grad_norm=1.0, consecutive_overflows=0, max_consecutive_overflows=4,
+    )
+    assert not res0["step_succeeded"] and res0["skip_reason"] == "zero_supervision"
+    assert step_calls == 0
+    assert torch.allclose(before_w, mod.head.weight)
+
+    # 2. AMP GradScaler overflow recovery: step skipped, scale halved, scheduler NOT stepped!
+    class _OverflowRecoveringScaler:
+        def __init__(self) -> None:
+            self._scale = 65536.0
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def scale(self, loss):
+            return loss * self._scale
+
+        def unscale_(self, optimizer) -> None:
+            for p in optimizer.param_groups[0]["params"]:
+                if p.grad is not None:
+                    p.grad.mul_(float("inf"))  # simulate FP16 overflow
+
+        def get_scale(self) -> float:
+            return self._scale
+
+        def step(self, optimizer) -> None:
+            return  # Skips update on overflow
+
+        def update(self) -> None:
+            self._scale *= 0.5
+
+    sup_mb = {
+        "input_ids": torch.tensor([[1, 2]]),
+        "attention_mask": torch.tensor([[1, 1]]),
+        "allowed_label_masks": torch.tensor([[0, 1]]),
+        "supervision_mask": torch.tensor([[0, 1]]),
+    }
+    amp_scaler = _OverflowRecoveringScaler()
+    res_ov = _execute_accumulated_optimizer_step(
+        model=mod, optimizer=opt, scheduler=_Sched(), scaler=amp_scaler,
+        accum_batches=[sup_mb], device=torch.device("cpu"), use_fp16=False,
+        max_grad_norm=1.0, consecutive_overflows=0, max_consecutive_overflows=4,
+    )
+    assert not res_ov["step_succeeded"] and res_ov["skip_reason"] == "amp_overflow_recovered"
+    assert res_ov["new_scale"] == 32768.0
+    assert res_ov["consecutive_overflows"] == 1
+    assert step_calls == 0
+
+    # Persistent consecutive overflows abort cleanly
+    with pytest.raises(FloatingPointError, match="Persistent FP16 gradient overflow"):
+        _execute_accumulated_optimizer_step(
+            model=mod, optimizer=opt, scheduler=_Sched(), scaler=amp_scaler,
+            accum_batches=[sup_mb], device=torch.device("cpu"), use_fp16=False,
+            max_grad_norm=1.0, consecutive_overflows=3, max_consecutive_overflows=4,
+        )
+
+    # 3. FP32 strict non-finite gradient failure & safe infinite ignored logits in losses.py
+    inf_logits = torch.tensor([[[float("inf")] * len(BIO_LABELS)]], requires_grad=True)
+    l_safe, cnt_safe = compute_partial_label_loss(inf_logits, torch.tensor([[0]]), torch.tensor([[0]]))
+    assert cnt_safe == 0 and torch.isfinite(l_safe) and float(l_safe.item()) == 0.0
+    with pytest.raises(ValueError, match="out-of-range"):
+        decode_bitmasks_to_boolean_tensor(torch.tensor([[1 << 20]]), num_labels=len(BIO_LABELS))
+    with pytest.raises(ValueError, match="binary"):
+        compute_partial_label_loss(torch.randn(1, 1, len(BIO_LABELS)), torch.tensor([[1]]), torch.tensor([[2]]))
+
+
+def test_oversized_collator_rejection_and_unsupported_overlap_precision() -> None:
+    collator = PIIDynamicCollator(pad_token_id=0, max_length=8)
+    with pytest.raises(ValueError, match="Oversized window sequence"):
+        collator([
+            {
+                "document_id": "d1", "window_index": 0, "num_windows": 1,
+                "content_start_token": 0, "content_end_token": 8,
+                "input_ids": list(range(10)), "attention_mask": [1] * 10,
+                "bio_labels": [0] * 10, "supervision_mask": [1] * 10,
+                "allowed_label_masks": [1] * 10,
+                "token_char_starts": list(range(10)), "token_char_ends": list(range(1, 11)),
+                "doc_token_indices": list(range(10)),
+            }
+        ])
+
+    # Prediction overlapping BOTH a gold canonical entity (wrong label!) and an adjacent unsupported span
+    # MUST be counted as FP, NOT excused as unscorable!
+    ev = evaluate_corpus_predictions([
+        {
+            "document_id": "d_overlap_fp", "source_key": "gretel_finance", "is_negative": False, "num_windows": 1,
+            "canonical_spans": [{"start": 10, "end": 20, "label": "PERSON"}],
+            "unsupported_spans": [{"start": 19, "end": 26}],
+            "missing_categories": [],
+            "predicted_spans": [{"start": 10, "end": 22, "label": "BANK_ACCOUNT"}],
+        }
+    ])
+    assert ev["overall"]["fp"] == 1
+    assert ev["overall"]["fn"] == 1
+    assert ev["overall"]["unscorable_predictions"]["total"] == 0
+
+    # All-O prediction -> 0 recall; exact perfect prediction -> F1=1.0
+    ev_perfect = evaluate_corpus_predictions([
+        {
+            "document_id": "d_perf", "source_key": "gretel_finance", "is_negative": False, "num_windows": 1,
+            "canonical_spans": [{"start": 0, "end": 5, "label": "EMAIL"}],
+            "unsupported_spans": [], "missing_categories": [],
+            "predicted_spans": [{"start": 0, "end": 5, "label": "EMAIL"}],
+        }
+    ])
+    assert ev_perfect["overall"]["micro_f1"] == 1.0
+
+    ev_zero = evaluate_corpus_predictions([
+        {
+            "document_id": "d_all_o", "source_key": "gretel_finance", "is_negative": False, "num_windows": 1,
+            "canonical_spans": [{"start": 0, "end": 5, "label": "EMAIL"}],
+            "unsupported_spans": [], "missing_categories": [],
+            "predicted_spans": [],
+        }
+    ])
+    assert ev_zero["overall"]["recall"] == 0.0 and ev_zero["overall"]["micro_f1"] == 0.0
+
+
+def test_complete_checkpoint_resume_validation_and_notebook_contract(tmp_path: Path) -> None:
+    from ml.pii.train import _save_resume_checkpoint
+
+    tiny_cfg = DistilBertConfig(
+        vocab_size=64, max_position_embeddings=32, sinusoidal_pos_embds=False,
+        n_layers=2, n_heads=2, dim=32, hidden_dim=64,
+        num_labels=len(BIO_LABELS), id2label={i: l for i, l in ID_TO_LABEL.items()}, label2id=dict(LABEL_TO_ID),
+    )
+    tiny_model = DistilBertForTokenClassification(tiny_cfg)
+    opt = torch.optim.AdamW(tiny_model.parameters(), lr=1e-4)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+
+    # 1. Incomplete resume checkpoint (optimizer state only, no model.safetensors) must fail loudly
+    bad_ckpt = tmp_path / "bad_ckpt"
+    bad_ckpt.mkdir()
+    torch.save({"global_step": 3}, bad_ckpt / "trainer_state.pt")
+    with pytest.raises(FileNotFoundError, match="refusing to load optimizer state"):
+        train_distilbert_pii(
+            PIITrainingConfig(output_dir=str(tmp_path / "out"), data_dir=str(tmp_path), resume_from_checkpoint=str(bad_ckpt), device="cpu")
+        )
+
+    # 2. Valid resume checkpoint compatibility mismatch (fp16 mismatch) rejects loudly
+    good_ckpt = tmp_path / "good_ckpt"
+    cfg_orig = PIITrainingConfig(output_dir=str(tmp_path / "out"), data_dir=str(tmp_path), fp16=False, device="cpu")
+    _save_resume_checkpoint(
+        resume_dir=good_ckpt, model=tiny_model, optimizer=opt, scheduler=sched, scaler=scaler,
+        config=cfg_orig, dataset_fingerprints={}, state_payload={"global_step": 1, "epoch": 1, "batch_in_epoch": 1, "best_micro_f1": 0.2, "best_val_loss": 1.0, "no_improve_evals": 0, "history": []},
+    )
+    assert (good_ckpt / "model.safetensors").exists() and (good_ckpt / "trainer_state.pt").exists()
+    with pytest.raises(ValueError, match="precision mismatch"):
+        train_distilbert_pii(
+            PIITrainingConfig(output_dir=str(tmp_path / "out"), data_dir=str(tmp_path), fp16=True, device="cpu", resume_from_checkpoint=str(good_ckpt))
+        )
+
+    # 3. Verify corrected Colab notebook contract (FP32 default, consistent eval fp16, RUN_FULL_TRAINING=False, empty outputs)
+    nb_path = Path("notebooks/DocuSafe_PII_Training.ipynb")
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    sources = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert "OPTIONAL_ENABLE_FP16 = False" in sources
+    assert "fp16=OPTIONAL_ENABLE_FP16" in sources
+    assert "use_fp16=BASE_CFG['fp16']" in sources
+    assert "RUN_FULL_TRAINING = False" in sources
+    assert "SMOKE_GATE_PASSED" in sources
+    assert "run_positive_entity_overfit_diagnostic" in sources
+    for cell in nb["cells"]:
+        if cell["cell_type"] == "code":
+            assert cell["outputs"] == []
+            assert cell["execution_count"] is None

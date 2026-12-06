@@ -42,7 +42,8 @@ def decode_doc_bio_tokens(
 
     raw_invalid_transitions = 0
     total_non_o_tokens = 0
-    total_tokens = len(doc_pred_label_ids)
+    total_tokens = 0
+    tag_counts: Counter[str] = Counter()
 
     spans: list[dict[str, Any]] = []
     active_label: str | None = None
@@ -64,7 +65,9 @@ def decode_doc_bio_tokens(
             prev_raw_tag = "O"
             continue
 
+        total_tokens += 1
         tag = ID_TO_LABEL[int(lid)]
+        tag_counts[tag] += 1
         if tag != "O":
             total_non_o_tokens += 1
         if not is_valid_bio_transition(prev_raw_tag, tag):
@@ -96,6 +99,7 @@ def decode_doc_bio_tokens(
         "total_tokens": total_tokens,
         "total_non_o_tokens": total_non_o_tokens,
         "raw_invalid_bio_transitions": raw_invalid_transitions,
+        "tag_counts": dict(tag_counts),
     }
     return spans, bio_stats
 
@@ -207,11 +211,11 @@ def _score_bucket(
             if p_lbl in missing:
                 unscorable_missing += 1
                 continue
-            overlaps_same_lbl_gold = any(
-                g[2] == p_lbl and _overlaps(p_st, p_en, g[0], g[1]) > 0 for g in remaining_gold
+            overlaps_any_gold = any(
+                _overlaps(p_st, p_en, g[0], g[1]) > 0 for g in gold
             )
             overlaps_unsup = any(_overlaps(p_st, p_en, u[0], u[1]) > 0 for u in unsup)
-            if overlaps_unsup and not overlaps_same_lbl_gold:
+            if overlaps_unsup and not overlaps_any_gold:
                 unscorable_unsupported += 1
                 continue
             exact_fp += 1
@@ -240,11 +244,11 @@ def _score_bucket(
             p_st, p_en, p_lbl = p
             if p_lbl in missing:
                 continue
-            overlaps_gold_same = any(
-                g[2] == p_lbl and _overlaps(p_st, p_en, g[0], g[1]) > 0 for g in gold
+            overlaps_any_gold = any(
+                _overlaps(p_st, p_en, g[0], g[1]) > 0 for g in gold
             )
             overlaps_unsup = any(_overlaps(p_st, p_en, u[0], u[1]) > 0 for u in unsup)
-            if overlaps_unsup and not overlaps_gold_same:
+            if overlaps_unsup and not overlaps_any_gold:
                 continue
             scorable_preds_all.append(p)
 
@@ -278,6 +282,7 @@ def _score_bucket(
         6,
     )
 
+    pred_entity_total = sum(len(item.get("predicted_spans", [])) for item in doc_items)
     return {
         "documents": len(doc_items),
         "precision": overall_exact["precision"],
@@ -288,6 +293,8 @@ def _score_bucket(
         "fp": exact_fp,
         "fn": exact_fn,
         "support": exact_tp + exact_fn,
+        "predicted_entity_count": pred_entity_total,
+        "ground_truth_entity_count": exact_tp + exact_fn,
         "per_entity": per_entity,
         "partial_span": {
             "precision": overall_partial["precision"],
@@ -352,12 +359,16 @@ def evaluate_corpus_predictions(
         inv = int(bio_diagnostics.get("raw_invalid_bio_transitions", 0))
         tot = int(bio_diagnostics.get("total_tokens", 0))
         non_o = int(bio_diagnostics.get("total_non_o_tokens", 0))
+        tag_counts = dict(bio_diagnostics.get("tag_counts", {}))
+        o_cnt = int(tag_counts.get("O", 0))
         bio_summary = {
             "raw_invalid_bio_transitions": inv,
             "total_non_o_tokens": non_o,
             "total_tokens": tot,
+            "predicted_o_pct": round(100.0 * _safe_div(o_cnt, tot), 2),
             "invalid_bio_rate_tokens": round(_safe_div(inv, tot), 6),
             "invalid_bio_rate_non_o": round(_safe_div(inv, non_o), 6),
+            "predicted_bio_distribution": tag_counts,
         }
 
     return {
