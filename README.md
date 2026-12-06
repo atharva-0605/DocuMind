@@ -43,6 +43,7 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── config.py
 │   ├── download_data.py
 │   ├── evaluate.py
+│   ├── improve_v2.py
 │   ├── preprocess.py
 │   ├── rejection.py
 │   └── train.py
@@ -50,12 +51,14 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── raw/
 │   └── processed/
 ├── models/
+│   └── v2/
 ├── tests/
 │   ├── test_dataset.py
 │   ├── test_environment.py
 │   ├── test_evaluation.py
 │   ├── test_preprocessing.py
-│   └── test_training.py
+│   ├── test_training.py
+│   └── test_v2_reliability.py
 ├── .env.example
 ├── .gitignore
 ├── DATASETS.md
@@ -96,13 +99,14 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1, Phase 1.5 — Calibration, Source Diagnostic, Unknown Detection, and Final Held-Out Evaluation (completed).
-- **Dataset & Partitions (Phase 1.3):** `1,326` eligible documents (`76` excluded) in `E:/DocuSafe_Data_V2/processed/`: `718` `train`, `95` `validation_genuine`, `89` `validation_synthetic`, `102` `test_genuine` (including `7` `Careerflow/ResumeBench` `real-anonymized` PDFs), `186` `test_synthetic`, `51` `unknown_val`, and `85` `unknown_test`.
-- **Training CV & Dev Validation (Phase 1.4):** Selected `LogisticRegression` (`5`-fold `StratifiedGroupKFold` CV accuracy `99.72%`, macro-F1 `0.9970 ± 0.0037`; `validation_genuine` closed-set accuracy `97.89%`, macro-F1 `0.9770`; `validation_synthetic` accuracy `100.00%`).
-- **Calibration, Thresholding & Independent Final Test (Phase 1.5):**
-  - Retained `uncalibrated_logistic_regression` (sigmoid OOF calibration reduced log loss `0.6138 -> 0.1452` and ECE `0.3945 -> 0.0203` on `validation_genuine`, but decreased genuine accuracy `0.9789 -> 0.9684`) with frozen thresholds `max_prob >= 0.30` and `margin >= 0.05` (`models/rejection_config.json`, hash `d3059786...`).
-  - **`test_genuine` (`n=102`; `Invoice` support `0`):** closed-set accuracy `94.12%` (macro-F1 `0.9487`), acceptance `92.16%`, accepted accuracy `98.94%`, end-to-end accuracy `91.18%`; **`Careerflow/ResumeBench` (`n=7` inside `test_genuine`):** `7/7` (`100.00%`).
-  - **`test_synthetic` (`n=186`; `Letter` support `0`):** closed-set accuracy `90.86%` (macro-F1 `0.8527`), acceptance `87.63%`, accepted accuracy `97.55%`, end-to-end accuracy `85.48%`.
-  - **`unknown_test` (`n=85`, DocLayNet OOD):** `38.82%` rejection (`33/85`), `61.18%` false acceptance (`45` misrouted to `Form`), with open-set AUROC `0.8979` (genuine+unknown) / `0.9352` (synthetic+unknown).
-- **Known Limitations (Not Production-Ready):** `Invoice` remains entirely synthetic (`0` genuine samples), `Resume` training remains synthetic/placeholder (`Careerflow/ResumeBench` has only `7` real test PDFs), source/template bias persists (`63.49%` 5-class source-held-out transfer on `train`), Unknown rejection is weak under the uncalibrated `0.30` threshold on DocLayNet documents, and public hosting requires upstream dataset license review.
+- **Current Phase:** Stage 1, Phase 1.5.1 — Reliability, Temperature Calibration, Multi-Signal Unknown Detection, and Local Deployment Readiness (completed; active model `v2` in `models/v2/`, preserving `v1` untouched in `models/`).
+- **Dataset & Partitions (Phase 1.3):** `1,326` eligible documents (`76` excluded) in `E:/DocuSafe_Data_V2/processed/`: `718` `train`, `95` `validation_genuine`, `89` `validation_synthetic`, `102` `test_genuine` (including `7` `Careerflow/ResumeBench` `real-anonymized` PDFs), `186` `test_synthetic`, `51` `unknown_val`, and `85` `unknown_test`. No untouched local files remain for fresh independent V2 testing.
+- **Version 1 Baseline (Phase 1.4 & 1.5):** Word TF-IDF `(1,2)` + uncalibrated `LogisticRegression` (`max_prob >= 0.30, margin >= 0.05`): CV macro-F1 `0.9970`, source-held-out `63.49%` (`macro_f1=0.5808`), `validation_genuine` log loss `0.6138` (ECE `0.3945`, accuracy `97.89%`), `unknown_val` rejection `50.98%`, and historical `unknown_test` rejection `38.82%`.
+- **Version 2 Reliability Improvement (Phase 1.5.1):**
+  - **Features & Source Diagnostic:** Word TF-IDF `(1,2)` + `LogisticRegression(C=1.0)` retained over `word+char_wb` candidates (which reduced `validation_genuine` accuracy `97.89% -> 95.79%`, slowed training `~4x`, and reduced genuine similarity AUROC `0.911 -> 0.839`). Multi-split source-held-out mean accuracy was `61.15%`.
+  - **Temperature Scaling (`T=0.1202`, OOF-fitted):** Preserved `100%` of argmax rankings (`validation_genuine` accuracy `97.89%`) while reducing `validation_genuine` log loss `0.6138 -> 0.1083` and ECE `0.3945 -> 0.0398`.
+  - **Multi-Signal Rejection (`Strategy 2: max_prob + margin + OOF TF-IDF familiarity consensus`):** Frozen thresholds (`max_prob >= 0.70`, `margin >= 0.05`, and consensus reject if `max_prob < 0.95 AND max_train_similarity < 0.12`) raised `unknown_val` rejection from **`50.98%` -> `70.59%`** while maintaining `validation_genuine` acceptance `90.53%`, accepted accuracy `98.84%`, and `validation_synthetic` `100.00%`.
+  - **Historical Benchmark Comparison (reused V1 test partitions, NOT fresh independent validation):** `unknown_test` rejection improved from `38.82%` -> **`58.82%`** (`50/85`), `test_genuine` acceptance was `90.20%` (`98.91%` accepted accuracy), and `Careerflow/ResumeBench` scored `7/7` (`100.00%`).
+  - **Local Integration Readiness:** [rejection.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/rejection.py) provides `load_verified_predictor` (SHA-256 verification) and `predict_documents` (input checks, zero-text logging privacy, confidence caveat, and manual review flags).
+- **Known Limitations (Not Production-Certified):** `Invoice` remains synthetic (`0` genuine samples), `Resume` training remains synthetic/placeholder (`7` real test PDFs), cross-source generalization remains limited (`61.15%` 3-split mean), `unknown_test` false acceptance remains `41.18%` under historical comparison, and public deployment requires separate upstream license review.
 - Classification API (`Phase 1.6`), DistilBERT PII detection, Gemini extraction, RAG, and LangGraph orchestration are not yet implemented.
