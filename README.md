@@ -39,9 +39,12 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 .
 ├── ml/
 │   ├── __init__.py
+│   ├── calibrate.py
 │   ├── config.py
 │   ├── download_data.py
+│   ├── evaluate.py
 │   ├── preprocess.py
+│   ├── rejection.py
 │   └── train.py
 ├── data/
 │   ├── raw/
@@ -50,6 +53,7 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 ├── tests/
 │   ├── test_dataset.py
 │   ├── test_environment.py
+│   ├── test_evaluation.py
 │   ├── test_preprocessing.py
 │   └── test_training.py
 ├── .env.example
@@ -92,10 +96,13 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1, Phase 1.4 — TF-IDF Feature Engineering and Classical ML Baseline Training (completed).
-- **Dataset (Phase 1.3):** `1,326` eligible documents (`76` excluded) partitioned into `E:/DocuSafe_Data_V2/processed/`: `718` `train`, `95` `validation_genuine`, `102` `test_genuine` (including `7` `Careerflow/ResumeBench` `real-anonymized` PDFs locked strictly for final independent evaluation), `89` `validation_synthetic`, `186` `test_synthetic`, `51` `unknown_val`, and `85` `unknown_test`.
-- **Training & Model Comparison (Phase 1.4):** Trained `LogisticRegression`, `MultinomialNB`, and `LinearSVC` with word-level TF-IDF (`(1, 2)`-grams, `20,000` vocabulary, sparse matrices) using 5-fold training-only `StratifiedGroupKFold` (`718` effective training docs, retaining all `16` substantive `LithiVR/Resumes` native PDFs):
-  - **Selected Baseline (`LogisticRegression`):** 5-fold CV macro-F1 `0.9970 ± 0.0037` (`0.9972` accuracy), `validation_genuine` supported macro-F1 `0.9770` (`Receipt`, `Letter`, `Form`; `0` unsupported predictions), and `validation_synthetic` supported macro-F1 `1.0000` (`Invoice`, `Receipt`, `Resume`).
-  - Intermediate `.joblib` pipelines and `training_results.json` are saved in `models/` (excluded from Git).
-- **Known Limitations:** Genuine `Invoice` evaluation and genuine `Resume` training/validation remain unrepresented (`test_genuine`, `test_synthetic`, `unknown_val`, `unknown_test`, and `Careerflow/ResumeBench` are reserved untouched for Phase 1.5).
-- Probability calibration, threshold optimization, `Unknown` detection, and FastAPI endpoints are not yet implemented.
+- **Current Phase:** Stage 1, Phase 1.5 — Calibration, Source Diagnostic, Unknown Detection, and Final Held-Out Evaluation (completed).
+- **Dataset & Partitions (Phase 1.3):** `1,326` eligible documents (`76` excluded) in `E:/DocuSafe_Data_V2/processed/`: `718` `train`, `95` `validation_genuine`, `89` `validation_synthetic`, `102` `test_genuine` (including `7` `Careerflow/ResumeBench` `real-anonymized` PDFs), `186` `test_synthetic`, `51` `unknown_val`, and `85` `unknown_test`.
+- **Training CV & Dev Validation (Phase 1.4):** Selected `LogisticRegression` (`5`-fold `StratifiedGroupKFold` CV accuracy `99.72%`, macro-F1 `0.9970 ± 0.0037`; `validation_genuine` closed-set accuracy `97.89%`, macro-F1 `0.9770`; `validation_synthetic` accuracy `100.00%`).
+- **Calibration, Thresholding & Independent Final Test (Phase 1.5):**
+  - Retained `uncalibrated_logistic_regression` (sigmoid OOF calibration reduced log loss `0.6138 -> 0.1452` and ECE `0.3945 -> 0.0203` on `validation_genuine`, but decreased genuine accuracy `0.9789 -> 0.9684`) with frozen thresholds `max_prob >= 0.30` and `margin >= 0.05` (`models/rejection_config.json`, hash `d3059786...`).
+  - **`test_genuine` (`n=102`; `Invoice` support `0`):** closed-set accuracy `94.12%` (macro-F1 `0.9487`), acceptance `92.16%`, accepted accuracy `98.94%`, end-to-end accuracy `91.18%`; **`Careerflow/ResumeBench` (`n=7` inside `test_genuine`):** `7/7` (`100.00%`).
+  - **`test_synthetic` (`n=186`; `Letter` support `0`):** closed-set accuracy `90.86%` (macro-F1 `0.8527`), acceptance `87.63%`, accepted accuracy `97.55%`, end-to-end accuracy `85.48%`.
+  - **`unknown_test` (`n=85`, DocLayNet OOD):** `38.82%` rejection (`33/85`), `61.18%` false acceptance (`45` misrouted to `Form`), with open-set AUROC `0.8979` (genuine+unknown) / `0.9352` (synthetic+unknown).
+- **Known Limitations (Not Production-Ready):** `Invoice` remains entirely synthetic (`0` genuine samples), `Resume` training remains synthetic/placeholder (`Careerflow/ResumeBench` has only `7` real test PDFs), source/template bias persists (`63.49%` 5-class source-held-out transfer on `train`), Unknown rejection is weak under the uncalibrated `0.30` threshold on DocLayNet documents, and public hosting requires upstream dataset license review.
+- Classification API (`Phase 1.6`), DistilBERT PII detection, Gemini extraction, RAG, and LangGraph orchestration are not yet implemented.

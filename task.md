@@ -1,6 +1,6 @@
 # DocuSafe AI — Development Roadmap
 
-> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Phase 1.4 TF-IDF baseline training and `LogisticRegression` candidate selection completed, ready for Phase 1.5 calibration, Unknown detection, and final held-out evaluation).
+> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Phase 1.5 calibration, source-generalization diagnostic, frozen Unknown rejection, and final held-out evaluation completed with limitations documented candidly, ready for Phase 1.6 local API wrapping).
 
 ## Stage 1 — Machine Learning
 
@@ -8,7 +8,7 @@
 - [x] Phase 1.2: Dataset selection and acquisition.
 - [x] Phase 1.3: OCR, preprocessing and data splitting.
 - [x] Phase 1.4: TF-IDF and model training.
-- [ ] Phase 1.5: Evaluation, calibration and Unknown detection.
+- [x] Phase 1.5: Evaluation, calibration and Unknown detection.
 - [ ] Phase 1.6: Model persistence and classification API.
 
 ## Stage 2 — Deep Learning
