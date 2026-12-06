@@ -4,7 +4,7 @@
 
 - [x] Phase 1.1: Project initialization.
 - [x] Phase 1.2: Dataset selection and acquisition.
-- [ ] Phase 1.3: OCR, preprocessing and data splitting.
+- [x] Phase 1.3: OCR, preprocessing and data splitting.
 - [ ] Phase 1.4: TF-IDF and model training.
 - [ ] Phase 1.5: Evaluation, calibration and Unknown detection.
 - [ ] Phase 1.6: Model persistence and classification API.

@@ -52,16 +52,45 @@
 - **Template Grouping:** Some synthetic/derived datasets share underlying generator templates (for example, `drew-ipp` degraded variants sharing `base_id`, `sukhrobnurali/resume-parsing-vision` sharing 3 base layout templates, and `AyoubChLin/Company-document-dataset-v2` sharing company/variant templates). `group_id` is recorded in `manifest.csv` so Phase 1.3 can apply group-aware deduplication and splitting.
 - **Privacy & PII:** Resumes use synthetic identities (`@example.com`, `+1 555-...`, `First Last`, `@email.com`); OPM forms are blank; NIST SD2 tax forms use NIST synthetic fill data; SEC `UPLOAD` letters and Federal Reserve `SR` letters are official public regulatory correspondence containing public corporate officer/counsel business contact blocks rather than private consumer PII.
 
-## Acquisition Instructions
+## Data Origin Audit & Preprocessing Summary (Phase 1.3)
+
+During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was classified by `data_origin`:
+
+- **Genuine (626 raw):** `Voxel51/consolidated_receipt_dataset` (`Receipt`, 100), SEC EDGAR `UPLOAD` (`Letter`, 190), Federal Reserve `SR Letters` (`Letter`, 60), U.S. OPM Forms (`Form`, 66), `jbarrow/CommonForms` (`Form`, 65), `docling-project/DocLayNet-v1.2` (`Unknown`, 145).
+- **Synthetic (753 raw):** `katanaml-org/invoices-donut-data-v1` (100 — upstream Mendeley `10.17632/tnj49gpmtz.2` consists of Python-generated synthetic invoices), `drew-ipp/invoice-extraction-benchmark` (100), `AyoubChLin/Company-document-dataset-v2` (50 invoice, 50 receipt), `albertobarnabo/synthetic-receipts-ocr` (100), `sukhrobnurali/resume-parsing-vision` (234), `hyturing/US_tax_forms_donut` (119 NIST-filled synthetic tax forms).
+- **Placeholder (16 raw):** `LithiVR/Resumes` (16 template resumes with placeholder contacts such as `First Last` and `(123) 456-7890`).
+
+### Partitioning Rules & Outcomes
+
+- Synthetic and placeholder documents are strictly restricted to `train`; synthetic/placeholder samples from official `validation` or `test` splits (`282` documents) were excluded (`synthetic_official_eval_boundary_excluded`) to preserve official evaluation boundaries without leaking synthetic data into genuine evaluation.
+- Quality, page-limit (`>20` pages), and lightweight English checks excluded `69` additional documents (`empty_text`: 25, `non_english_language`: 20, `insufficient_text`: 16, `exceeds_page_limit`: 8).
+- **Eligible Processed Dataset (`1,044` documents in `E:/DocuSafe_Data_V2/processed/`):**
+  - `Invoice`: `94` (`train`: 94 synthetic; `validation`: 0; `test`: 0)
+  - `Receipt`: `177` (`train`: 14 genuine + 109 synthetic = 123; `validation`: 27 genuine; `test`: 27 genuine)
+  - `Resume`: `188` (`train`: 172 synthetic + 16 placeholder = 188; `validation`: 0; `test`: 0)
+  - `Letter`: `245` (`train`: 171 genuine; `validation`: 37 genuine; `test`: 37 genuine)
+  - `Form`: `204` (`train`: 48 genuine + 94 synthetic = 142; `validation`: 31 genuine; `test`: 31 genuine)
+  - `Unknown`: `136` (`unknown_val`: 51 genuine; `unknown_test`: 85 genuine)
+- **Calibration Strategy for Phase 1.5:** Because genuine validation subsets contain 27–37 documents for supported classes, Phase 1.5 should use training-only out-of-fold (OOF) probability calibration (e.g., group-aware cross-validation on `train`) rather than splitting `validation` into tiny sub-partitions.
+- **Privacy Note:** `clean_and_mask_text` applies conservative regex masking (`[EMAIL]`, `[PHONE]`, `[PAN]`, `[SSN]`, `[IBAN]`, `[CARD]`), which reduces recognizable PII exposure in processed CSVs but does not guarantee complete anonymization.
+- **Evaluation Coverage Blocker:** `Invoice` and `Resume` currently have **zero genuine validation/test samples** (`Careerflow/ResumeBench` and `sumin-yu/PopResume` require gated Hugging Face access approval). Five-class real-world evaluation is blocked until genuine authorized `Invoice` and `Resume` evaluation documents are added.
+
+## Acquisition & Preprocessing Instructions
 
 1. Ensure `.env` sets `DATA_DIR=E:/DocuSafe_Data_V2` (or your desired local non-synced directory).
-2. Activate `.venv` and run the deterministic, resumable acquisition script (seed `42`, max `2` workers, `1 GB` download budget):
+2. Acquire raw documents (seed `42`, max `2` workers, `1 GB` download budget):
 
    ```powershell
    .\.venv\Scripts\python.exe -m ml.download_data
    ```
 
-3. Verify the acquired dataset and manifest:
+3. Run OCR, cleaning, deduplication, and group-aware partitioning:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m ml.preprocess
+   ```
+
+4. Verify the dataset, preprocessing, and splits:
 
    ```powershell
    .\.venv\Scripts\python.exe -m pytest -v
