@@ -64,3 +64,14 @@ RAW_DATA_DIR: Path = DATA_DIR / "raw"
 PROCESSED_DATA_DIR: Path = DATA_DIR / "processed"
 MODELS_DIR: Path = resolve_models_dir()
 TESSERACT_CMD: str | None = resolve_tesseract_cmd()
+
+
+def resolve_v3_data_dir(v2_data_dir: Path = DATA_DIR) -> Path:
+    """Return the separate Version 3 dataset workspace directory without mutating V2."""
+    raw_value = os.getenv("DATA_DIR_V3", "").strip()
+    if raw_value:
+        return Path(raw_value).expanduser().resolve()
+    return v2_data_dir.parent / "DocuSafe_Data_V3"
+
+
+V3_DATA_DIR: Path = resolve_v3_data_dir()

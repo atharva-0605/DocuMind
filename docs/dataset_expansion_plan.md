@@ -64,3 +64,37 @@ All **`1,326` existing Phase 1.3–1.6 partitions stay completely frozen and unt
 3. **Deduplication & Leakage Controls:** Reuse `ml/preprocess.py` SHA-256 exact dedup, MinHash near-duplicate filtering (`Jaccard >= 0.85`), official split preservation, and cross-source `group_id` isolation across **all `~2,221` combined records**.
 4. **Honest Evaluation Boundary:** Fresh `test_fresh_genuine` reaches `30–50` docs per class for `Receipt`, `Letter`, `Form`, and `120` for `Unknown`, while explicitly flagging **`0` fresh genuine `Invoice` and `0` fresh genuine `Resume` test docs** (and keeping the user's college fee receipt strictly outside all training/test sets).
 5. **Storage & Resource Check:** Drive `E:` has **`40.82 GiB` free**; `~320 MiB` planned raw additions keep total `DATA_DIR` raw size around **`~730 MiB`** (`< 0.75 GiB`, well under the `2 GiB` limit) and require `~9` CPU minutes of OCR/preprocessing.
+
+---
+
+## 5. Phase 1.7.2 Pre-Acquisition Verification & Reconciled V3 Allocation Addendum
+
+Before running any V3 downloads, upstream verification checks were performed for every candidate dataset:
+
+### Source Permission & Quality Adjustments
+1. **`SEC EDGAR CORRESP` (`Letter`) — SKIPPED & REPLACED:** Verification of SEC EFTS (`forms=CORRESP`, 2020–2024) showed `0/100` sampled filings in PDF format (CORRESP submissions are `.htm`/`.xml`), and private corporate/law-firm authorship falls outside `17 U.S.C. § 105`. Replaced with **Federal Election Commission (`FEC`) Advisory Opinions — Final Opinions** (`api.open.fec.gov`, `2,096` AOs available, verified PDF letters under `17 U.S.C. § 105` U.S. Federal Government Public Domain).
+2. **`SEC EDGAR 10-K` (`Unknown`) — SKIPPED:** Private issuer filings are excluded because `theatticusproject/cuad` (`CC-BY-4.0`, verified `14/16` sampled Part I PDFs `<= 20` pages), `Panhapich/bank-statement-structure-recognition` (`MIT`), and `jordanparker6/publaynet` (`CDLA-Permissive-1.0` / PMC Open Access `CC-BY`) cleanly satisfy the entire `+200` `Unknown` target without private `10-K` copyright reliance.
+3. **`Voxel51/high-quality-invoice-images-for-ocr` (`Invoice`) — REJECTED:** Sample inspection revealed `4/8` exact binary SHA-256 duplicates across consecutive rows (`0=1`, `2=3`, `4=5`, `6=7`) and zero template-family metadata. Adjusted synthetic `Invoice` expansion from `+200` to **`+120`** using only `mathieu1256/FATURA2-invoices` (`CC-BY-4.0`, `8` unique images in `8` sampled rows) partitioned with disjoint bounding-box layout template clusters across `train` (`~70%` clusters, official `train` split) and `test_fresh_synthetic` (`~30%` held-out clusters, official `test` split).
+4. **`U.S. IRS Public Blank Forms` (`Form`):** Verified `135` distinct English blank `f*.pdf` forms via IRS Picklist `productNumber` queries (`17 U.S.C. § 105` Public Domain), filtering out Spanish (`*sp.pdf`/`*s.pdf`), Instructions (`i*.pdf`), Publications (`p*.pdf`), and PDFs `> 20` pages, grouped strictly by root form family (e.g., `1040` series stays in one partition).
+5. **`ICDAR 2019 SROIE` & `CORD` (`Receipt`):** Verified `jsdnrs/ICDAR2019-SROIE` (`CC-BY-4.0` in repo `NOTICE`, academic/non-commercial RRC benchmark). `naver-clova-ix/cord-v2` and `Voxel51/consolidated_receipt_dataset` hit Hugging Face `datasets-server` HTTP 422 (`Scan size limit exceeded: 491.5 MB > 300 MB` Parquet row-group limit), so to honor selective non-monolithic acquisition, the `+50` `train_additional` receipt allocation was filled using unused official `train` samples from `ICDAR2019-SROIE` (`350` total: `250 train_additional`, `50 val_additional_known`, `50 test_fresh_genuine`).
+
+### Reconciled V3 New-Document Acquisition & Partition Plan (`815` New Documents)
+
+*(All rows and columns sum exactly; existing `1,326` eligible V2 documents in `E:/DocuSafe_Data_V2` remain completely frozen and are imported by metadata/text reference into V3 with zero re-OCR or test contamination.)*
+
+| Class | Verified Sources (V3 Additions) | Origin | Target Add | `train_additional` | `val_additional_known` | `unknown_val_additional` | `test_fresh_genuine` | `test_fresh_synthetic` | `unknown_test_fresh` | `fresh_test` Total |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Receipt`** | `jsdnrs/ICDAR2019-SROIE` (`350`: `300 train split`, `50 test split`) | Genuine | **350** | 250 | 50 | 0 | 50 | 0 | 0 | **50** |
+| **`Invoice`** | `mathieu1256/FATURA2-invoices` *(template-cluster isolated)* | Synthetic | **120** | 80 | 0 | 0 | 0 | 40 | 0 | **40** |
+| **`Resume`** | *None verified (blocker documented)* | — | **0** | 0 | 0 | 0 | 0 | 0 | 0 | **0** |
+| **`Letter`** | `FEC Advisory Opinions` (`api.open.fec.gov`, Final Opinion PDFs) | Genuine | **80** | 35 | 15 | 0 | 30 | 0 | 0 | **30** |
+| **`Form`** | `U.S. IRS Public Blank Forms` (`irs.gov/pub/irs-pdf/f*.pdf`) | Genuine | **65** | 25 | 10 | 0 | 30 | 0 | 0 | **30** |
+| **`Unknown`** | `theatticusproject/cuad` (`80`), `Panhapich/bank-stmt` (`60` syn), `jordanparker6/publaynet` (`60`) | Mixed (`140` Gen / `60` Syn) | **200** | 0 | 0 | 80 | 0 | 0 | 120 | **120** |
+| **Total** | **7 Newly Verified/Supplemented Sources** | **635 Gen / 180 Syn** | **815** | **390** | **75** | **80** | **110** | **40** | **120** | **270** |
+
+### Executed V3 Acquisition & Preprocessing Results (`E:/DocuSafe_Data_V3`)
+During execution, `IRS Blank Forms` raw acquisition was topped up (`+10` blank forms -> `75` raw acquired) to compensate cleanly for `8` form-family cross-split exclusions (`f4506` series) and `4` non-English form exclusions so `test_fresh_genuine` reached the exact **`>= 30`** `Form` floor:
+- **New Raw Acquired:** **`825`** (`143.07 MiB`, zero collector failures) -> **`796`** newly eligible (`29` excluded: `12 empty_text`, `8 v3_group_cross_split`, `7 non_english_language`, `1 insufficient_text`, `1 v2_exact_text_duplicate`).
+- **Combined V3 Dataset:** **`2,227`** manifest rows (`1,402` V2 preserved + `825` V3 new) -> **`2,122`** eligible (`1,326` V2 locked + `796` V3 new) + `105` excluded (`76` V2 + `29` V3).
+- **Fresh Independent Test Totals (`262`):** `test_fresh_genuine = 104` (`Receipt: 44`, `Letter: 30`, `Form: 30`), `test_fresh_synthetic = 40` (`Invoice: 40`), `unknown_test_fresh = 118` (`CUAD`, `Panhapich`, `PubLayNet`).
+- **Additional Dev Partitions:** `train_additional = 380` (`Receipt: 242`, `Invoice: 80`, `Letter: 35`, `Form: 23`), `val_additional_known = 74` (`Receipt: 50`, `Letter: 15`, `Form: 9`), `unknown_val_additional = 80`.

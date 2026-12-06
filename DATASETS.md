@@ -112,3 +112,37 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
    ```powershell
    .\.venv\Scripts\python.exe -m pytest -v
    ```
+
+---
+
+## Version 3 Targeted Expansion Dataset (`E:/DocuSafe_Data_V3`, Phase 1.7.2)
+
+- **Separate Workspace Preservation:** All `1,402` raw / `1,326` eligible Version 2 files and splits in `E:/DocuSafe_Data_V2` remain completely unmodified. Version 3 lives separately at `V3_DATA_DIR` (`E:/DocuSafe_Data_V3`), importing existing V2 records by relative reference without duplicating `410 MiB` of V2 raw media or re-running OCR on V2 documents.
+- **V3 Expansion Sources & Verified Outcomes (`825` Newly Acquired / `143.07 MiB`, Zero Collectors Failed):**
+
+| Class | Added Source(s) | Origin | License / Basis | Raw Added | Eligible Added | V3 New Partition Breakdown (`train_add / val_add / unk_val_add / fresh_gen / fresh_syn / unk_fresh`) |
+|---|---|---|---:|---:|---:|---|
+| **`Receipt`** | `jsdnrs/ICDAR2019-SROIE` | Genuine | `CC-BY-4.0` (repo NOTICE; ICDAR Academic) | `350` | `336` | `242 / 50 / 0 / 44 / 0 / 0` |
+| **`Invoice`** | `mathieu1256/FATURA2-invoices` | Synthetic | `CC-BY-4.0` (bbox template-cluster isolated) | `120` | `120` | `80 / 0 / 0 / 0 / 40 / 0` |
+| **`Resume`** | *None verified (`7` V2 ResumeBench preserved)* | — | Blocker preserved honestly | `0` | `0` | `0 / 0 / 0 / 0 / 0 / 0` |
+| **`Letter`** | `FEC Advisory Opinions` (`Final Opinion` PDFs) | Genuine | `17 U.S.C. § 105` (Public Domain) | `80` | `80` | `35 / 15 / 0 / 30 / 0 / 0` |
+| **`Form`** | `U.S. IRS Public Blank Forms` (`irs.gov/pub/irs-pdf/`) | Genuine | `17 U.S.C. § 105` (Public Domain) | `75` | `62` | `23 / 9 / 0 / 30 / 0 / 0` |
+| **`Unknown`** | `theatticusproject/cuad` (`80`), `Panhapich/bank-stmt` (`60` syn), `jordanparker6/publaynet` (`60`) | Mixed (`140` Gen / `60` Syn) | `CC-BY-4.0`, `MIT`, `CDLA-Permissive-1.0` / `CC-BY` | `200` | `198` | `0 / 0 / 80 / 0 / 0 / 118` |
+| **V3 New Total** | **7 Newly Verified Sources** | **645 Gen / 180 Syn** | **All Permissions Verified** | **`825`** | **`796`** | **`380 / 74 / 80 / 104 / 40 / 118`** |
+
+- **Rejected / Skipped Candidates During Phase 1.7.2 Verification:**
+  - `Voxel51/high-quality-invoice-images-for-ocr`: Rejected (`50%` exact duplicate pairs in rows `0–7`, missing template-family tags).
+  - `SEC EDGAR CORRESP` & `SEC 10-K`: Skipped (`CORRESP` had `0/100` PDFs in EFTS and private issuer copyright; replaced `Letter` with `17 U.S.C. § 105` FEC Final Advisory Opinion PDFs and fulfilled `Unknown` without `10-K`).
+  - `naver-clova-ix/cord-v2` / `Voxel51/consolidated_receipt_dataset` additional slice: Skipped after hitting Hugging Face `datasets-server` HTTP 422 (`491.5 MB` Parquet scan > `300 MB` viewer limit); filled `+50` genuine `train_additional` receipts using unused `ICDAR2019-SROIE` official `train` samples.
+- **Combined V3 Totals (`2,227` Manifest Rows -> `2,122` Eligible + `105` Excluded):**
+  - Historical V2 partitions remain locked verbatim (`train: 718`, `validation_genuine: 95`, `validation_synthetic: 89`, `test_genuine: 102`, `test_synthetic: 186`, `unknown_val: 51`, `unknown_test: 85`).
+  - Fresh untouched independent test coverage (`262` docs): `test_fresh_genuine = 104` (`Receipt: 44`, `Letter: 30`, `Form: 30`), `test_fresh_synthetic = 40` (`Invoice: 40` held-out FATURA2 templates), `unknown_test_fresh = 118` (`CUAD`, `Panhapich`, `PubLayNet` — zero `DocLayNet` overlap).
+  - Additional V3 exclusions (`29` new docs): `empty_text: 12`, `v3_group_cross_split: 8`, `non_english_language: 7`, `insufficient_text: 1`, `v2_exact_text_duplicate: 1`.
+- **Remaining Honest Gaps:** Genuine commercial/institutional `Invoice` documents, genuine full-document training `Resume` documents (`7` `ResumeBench` PDFs remain test-only), educational fee receipts, and hospital payment receipts remain absent publicly due to format, privacy (FERPA/HIPAA), and licensing barriers.
+- **Re-Running V3 Scripts:**
+
+  ```powershell
+  .\.venv\Scripts\python.exe -u -m ml.expand_data_v3
+  .\.venv\Scripts\python.exe -u -m ml.preprocess_v3
+  .\.venv\Scripts\python.exe -m pytest -v
+  ```

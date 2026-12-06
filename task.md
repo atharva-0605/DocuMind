@@ -12,7 +12,7 @@
 - [x] Phase 1.5.1: Model reliability, temperature calibration and multi-signal Unknown detection.
 - [x] Phase 1.6: Model persistence and classification API.
 - [x] Phase 1.7.1: Failure analysis and targeted dataset research.
-- [ ] Phase 1.7.2: Dataset expansion and preprocessing.
+- [x] Phase 1.7.2: Dataset expansion and preprocessing.
 - [ ] Phase 1.7.3: Version 3 model development.
 - [ ] Phase 1.7.4: Fresh evaluation, API integration and backend hardening.
 

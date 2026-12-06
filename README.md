@@ -61,8 +61,10 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── config.py
 │   ├── download_data.py
 │   ├── evaluate.py
+│   ├── expand_data_v3.py
 │   ├── improve_v2.py
 │   ├── preprocess.py
+│   ├── preprocess_v3.py
 │   ├── rejection.py
 │   └── train.py
 ├── data/
@@ -77,7 +79,8 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── test_evaluation.py
 │   ├── test_preprocessing.py
 │   ├── test_training.py
-│   └── test_v2_reliability.py
+│   ├── test_v2_reliability.py
+│   └── test_v3_dataset.py
 ├── .env.example
 ├── .gitignore
 ├── DATASETS.md
@@ -118,7 +121,8 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1 **Completed** (Phases 1.1–1.6) — Local FastAPI Document Classification API integrating the SHA-256-verified Version 2 TF-IDF + Temperature-Scaled Logistic Regression classifier (`models/v2/`, preserving Version 1 in `models/`).
+- **Current Phase:** Stage 1 **Phases 1.1–1.7.2 Completed** — Local FastAPI Document Classification API remains pinned to SHA-256-verified **Version 2** (`models/v2/`), while **Phase 1.7.2** built the expanded Version 3 corpus at `E:/DocuSafe_Data_V3` (`2,227` raw / `2,122` eligible documents) ready for Phase 1.7.3 training without modifying V1/V2 models or `E:/DocuSafe_Data_V2`.
+- **Phase 1.7.2 Dataset Expansion Summary (`E:/DocuSafe_Data_V3`):** Preserves all `1,402` raw / `1,326` eligible Version 2 documents untouched by reference and adds `825` newly acquired (`796` eligible, `143.07 MiB`) documents across `ICDAR2019-SROIE` (`Receipt`), `FATURA2` (`Invoice`, synthetic template-isolated), `FEC Advisory Opinions` (`Letter`), `U.S. IRS Blank Forms` (`Form`), and `CUAD` / `Panhapich Bank Statements` / `PubLayNet` (`Unknown`), establishing `262` fresh independent test documents (`test_fresh_genuine = 104`, `test_fresh_synthetic = 40`, `unknown_test_fresh = 118`). Genuine `Invoice`, genuine training `Resume`, educational fee receipts, and medical receipts remain documented blockers. See [DATASETS.md](file:///c:/Users/DELL/Desktop/RAG%20Project/DATASETS.md) and [docs/dataset_expansion_plan.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/dataset_expansion_plan.md).
 - **Local Integration & Readiness (Phase 1.6):** Implemented modular FastAPI server ([backend/main.py](file:///c:/Users/DELL/Desktop/RAG%20Project/backend/main.py)) with one-time lifespan verification (`load_verified_predictor`), streaming upload limits (`10 MiB` file / `30 MiB` batch / `5` files / `20` pages / `25 MP` / `100,000` chars / `60s` timeout / `1` concurrent OCR op), magic-byte validation (`PDF`, `PNG`, `JPG`, `JPEG`, `TIFF`), training-consistent normalization + PII masking (`clean_and_mask_text`), temporary file cleanup, and standardized HTTP error handling.
 - **Stage 1 Baseline Performance Summary (V2 Active):**
   - Training 5-fold CV accuracy `99.72%` (`macro_f1 = 0.9970`), 3-split source-held-out mean accuracy `61.15%`.
