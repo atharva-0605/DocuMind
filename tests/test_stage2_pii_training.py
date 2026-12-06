@@ -1,0 +1,315 @@
+"""Offline tests for Stage 2 Phase 2.4 preprocessing checks, baseline, dataset, losses, training, metrics, and bundle."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers import AutoModelForTokenClassification, DistilBertConfig, DistilBertForTokenClassification
+
+from ml.pii.alignment import IGNORE_LABEL_ID, build_o_allowed_mask, decode_allowed_label_mask, encode_allowed_label_mask
+from ml.pii.baseline import (
+    UNSUPPORTED_BASELINE_CATEGORIES,
+    get_baseline_capabilities,
+    iban_is_valid,
+    luhn_is_valid,
+    predict_deterministic_pii,
+)
+from ml.pii.config import PII_DATA_DIR
+from ml.pii.dataset import PIIDynamicCollator, load_pii_window_dataset
+from ml.pii.losses import PartialLabelCrossEntropyLoss, compute_partial_label_loss, decode_bitmasks_to_boolean_tensor
+from ml.pii.metrics import aggregate_window_predictions_to_document, decode_doc_bio_tokens, evaluate_corpus_predictions
+from ml.pii.schema import BIO_LABELS, ID_TO_LABEL, LABEL_TO_ID
+from ml.pii.train import (
+    PIITrainingConfig,
+    resolve_execution_device,
+    run_microbatch_accumulation_step,
+    save_pii_model_bundle,
+    train_distilbert_pii,
+)
+
+
+def test_preprocessing_closure_bitmasks_and_singletons() -> None:
+    for idx, tag in enumerate(BIO_LABELS):
+        mask = encode_allowed_label_mask([idx])
+        assert mask == (1 << idx)
+        assert decode_allowed_label_mask(mask) == [tag]
+
+    nem_mask = build_o_allowed_mask(["PASSPORT"])
+    assert nem_mask == 24577
+    assert decode_allowed_label_mask(nem_mask) == ["O", "B-PASSPORT", "I-PASSPORT"]
+    assert decode_allowed_label_mask(0) == []
+
+
+def test_deterministic_baseline_rules_checksums_and_hard_negatives() -> None:
+    caps = get_baseline_capabilities()
+    assert caps["unsupported_categories"] == list(UNSUPPORTED_BASELINE_CATEGORIES)
+    assert luhn_is_valid("4532015112830366")
+    assert not luhn_is_valid("4532015112830367")
+    assert iban_is_valid("DE89 3704 0044 0532 0130 00")
+    assert not iban_is_valid("DE89 3704 0044 0532 0130 01")
+
+    text = (
+        "Applicant: Jane Doe lives at 100 Main St. "
+        "Email jane.doe@example.com, Phone +1 (415) 555-0199, "
+        "DOB: 1990-05-12, Card 4532-0151-1283-0366, "
+        "IBAN DE89 3704 0044 0532 0130 00, Passport No: P1234567, SSN: 123-45-6789. "
+        "Hard negatives: Invoice date 2025-01-10, Server IP 192.168.10.25, Ref #0000."
+    )
+    preds = predict_deterministic_pii(text)
+    labels_found = {p["label"] for p in preds}
+    assert {"EMAIL", "PHONE", "DOB", "CREDIT_CARD", "BANK_ACCOUNT", "PASSPORT", "ID_NUMBER"}.issubset(labels_found)
+    assert "PERSON" not in labels_found and "ADDRESS" not in labels_found
+    for p in preds:
+        span_txt = text[p["start"] : p["end"]]
+        assert span_txt != ""
+        assert "192.168.10.25" not in span_txt
+        assert "2025-01-10" not in span_txt
+
+
+def test_partial_label_loss_equivalence_stability_and_grad_accum() -> None:
+    torch.manual_seed(7)
+    logits = torch.randn(2, 4, len(BIO_LABELS), requires_grad=True)
+
+    # 1. Exact singleton equivalence to F.cross_entropy
+    target_ids = torch.tensor([[0, 1, 3, 5], [7, 9, 11, 13]])
+    singleton_masks = 1 << target_ids
+    sup_mask = torch.ones_like(target_ids)
+    pl_loss, cnt = compute_partial_label_loss(logits, singleton_masks, sup_mask, reduction="mean")
+    ce_loss = F.cross_entropy(logits.view(-1, len(BIO_LABELS)), target_ids.view(-1))
+    assert cnt == 8
+    assert torch.allclose(pl_loss, ce_loss, atol=1e-6)
+
+    # 2. Multi-label allowed set (Nemotron missing PASSPORT mask 24577) & ignored zero-grad tokens
+    nem_mask = build_o_allowed_mask(["PASSPORT"])
+    logits2 = torch.randn(1, 3, len(BIO_LABELS), requires_grad=True)
+    masks2 = torch.tensor([[nem_mask, 0, 1 << LABEL_TO_ID["B-PERSON"]]])
+    sup2 = torch.tensor([[1, 0, 1]])
+    loss_fn = PartialLabelCrossEntropyLoss(reduction="mean")
+    val2 = loss_fn(logits2, masks2, sup2)
+    val2.backward()
+    assert torch.all(logits2.grad[0, 1] == 0.0)  # Ignored position gets exact zero direct gradient
+    # Manual logsumexp check on token 0
+    allowed_set = [0, LABEL_TO_ID["B-PASSPORT"], LABEL_TO_ID["I-PASSPORT"]]
+    manual0 = torch.logsumexp(logits2[0, 0], dim=-1) - torch.logsumexp(logits2[0, 0, allowed_set], dim=-1)
+    assert torch.isfinite(manual0) and torch.isfinite(val2)
+
+    # 3. Extreme logits stability & empty supervision batch handling
+    extreme = torch.tensor([[[100.0] + [-100.0] * (len(BIO_LABELS) - 1)]], requires_grad=True)
+    l_ext, _ = compute_partial_label_loss(extreme, torch.tensor([[1]]), torch.tensor([[1]]))
+    assert torch.isfinite(l_ext) and float(l_ext.item()) == pytest.approx(0.0, abs=1e-5)
+
+    empty_loss, empty_cnt = compute_partial_label_loss(extreme, torch.tensor([[0]]), torch.tensor([[0]]))
+    assert empty_cnt == 0 and float(empty_loss.item()) == 0.0
+    empty_loss.backward()
+    assert torch.all(extreme.grad == 0.0)
+
+    # 4. Inconsistency check: supervision_mask=1 with allowed_mask=0 must fail loudly
+    with pytest.raises(ValueError, match="empty allowed_label_masks"):
+        compute_partial_label_loss(logits, torch.zeros_like(target_ids), torch.ones_like(target_ids))
+
+    # 5. Gradient accumulation normalization across microbatches with unequal supervised token counts
+    class _TinyLinear(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = torch.nn.Embedding(32, 8)
+            self.head = torch.nn.Linear(8, len(BIO_LABELS))
+
+        def forward(self, input_ids, attention_mask=None):
+            class _Out:
+                pass
+            o = _Out()
+            o.logits = self.head(self.emb(input_ids))
+            return o
+
+    m_single = _TinyLinear()
+    m_accum = _TinyLinear()
+    m_accum.load_state_dict(m_single.state_dict())
+
+    mb1 = {
+        "input_ids": torch.tensor([[1, 2, 3, 4]]),
+        "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+        "allowed_label_masks": torch.tensor([[0, 1, 2, 4]]),  # 3 sup tokens
+        "supervision_mask": torch.tensor([[0, 1, 1, 1]]),
+    }
+    mb2 = {
+        "input_ids": torch.tensor([[5, 6, 0, 0]]),
+        "attention_mask": torch.tensor([[1, 1, 0, 0]]),
+        "allowed_label_masks": torch.tensor([[0, 24577, 0, 0]]),  # 1 sup token
+        "supervision_mask": torch.tensor([[0, 1, 0, 0]]),
+    }
+    full_batch = {k: torch.cat([mb1[k], mb2[k]], dim=0) for k in mb1}
+
+    m_single.zero_grad()
+    loss_f, sup_f = compute_partial_label_loss(
+        m_single(full_batch["input_ids"]).logits,
+        full_batch["allowed_label_masks"],
+        full_batch["supervision_mask"],
+        reduction="mean",
+    )
+    loss_f.backward()
+
+    m_accum.zero_grad()
+    step_l, sup_a, _, _ = run_microbatch_accumulation_step(
+        model=m_accum, accum_batches=[mb1, mb2], device=torch.device("cpu")
+    )
+    assert sup_f == sup_a == 4
+    assert step_l == pytest.approx(float(loss_f.item()), abs=1e-6)
+    assert torch.allclose(m_single.head.weight.grad, m_accum.head.weight.grad, atol=1e-6)
+
+
+def test_dynamic_collator_device_guard_and_tiny_model_roundtrip(tmp_path: Path) -> None:
+    collator = PIIDynamicCollator(pad_token_id=0, max_length=16, pad_to_multiple_of=8)
+    features = [
+        {
+            "window_id": "d1::w000", "document_id": "d1", "source_key": "gretel_finance",
+            "is_negative": False, "window_index": 0, "num_windows": 1,
+            "content_start_token": 0, "content_end_token": 3,
+            "input_ids": [101, 12, 13, 14, 102], "attention_mask": [1, 1, 1, 1, 1],
+            "bio_labels": [-100, 1, 2, 0, -100], "supervision_mask": [0, 1, 1, 1, 0],
+            "allowed_label_masks": [0, 2, 4, 1, 0],
+            "token_char_starts": [0, 0, 2, 5, 0], "token_char_ends": [0, 2, 4, 8, 0],
+            "doc_token_indices": [-1, 0, 1, 2, -1],
+        },
+        {
+            "window_id": "d2::w000", "document_id": "d2", "source_key": "nemotron_pii",
+            "is_negative": True, "window_index": 0, "num_windows": 1,
+            "content_start_token": 0, "content_end_token": 1,
+            "input_ids": [101, 15, 102], "attention_mask": [1, 1, 1],
+            "bio_labels": [-100, 0, -100], "supervision_mask": [0, 1, 0],
+            "allowed_label_masks": [0, 24577, 0],
+            "token_char_starts": [0, 0, 0], "token_char_ends": [0, 3, 0],
+            "doc_token_indices": [-1, 0, -1],
+        },
+    ]
+    batch = collator(features)
+    assert batch["input_ids"].shape == (2, 8)  # Padded to multiple of 8
+    assert batch["attention_mask"][1, 3:].sum().item() == 0
+    assert (batch["bio_labels"][1, 3:] == IGNORE_LABEL_ID).all()
+    assert batch["supervision_mask"][1, 3:].sum().item() == 0
+    assert batch["allowed_label_masks"][1, 3:].sum().item() == 0
+    assert len(batch["metadata"]) == 2
+
+    if not torch.cuda.is_available():
+        with pytest.raises(RuntimeError, match="CUDA is unavailable"):
+            resolve_execution_device("cuda")
+
+    # Save & reload tiny DistilBERT architecture via safetensors cleanly
+    tiny_cfg = DistilBertConfig(
+        vocab_size=64, max_position_embeddings=32, sinusoidal_pos_embds=False,
+        n_layers=2, n_heads=2, dim=32, hidden_dim=64,
+        num_labels=len(BIO_LABELS), id2label={i: l for i, l in ID_TO_LABEL.items()}, label2id=dict(LABEL_TO_ID),
+    )
+    tiny_model = DistilBertForTokenClassification(tiny_cfg)
+    dummy_cfg = PIITrainingConfig(output_dir=str(tmp_path / "run"), data_dir=str(tmp_path))
+    bundle_dir = tmp_path / "run/best_model"
+    checksums = save_pii_model_bundle(
+        model=tiny_model,
+        bundle_dir=bundle_dir,
+        tokenizer_cache_dir=None,
+        config=dummy_cfg,
+        model_info={"num_labels": len(BIO_LABELS)},
+        metrics={"overall": {"micro_f1": 0.5}},
+        history=[],
+        dataset_fingerprints={},
+        selection_reason="unit_test",
+    )
+    assert "model.safetensors" in checksums
+    assert not (bundle_dir / "optimizer_state.pt").exists()
+    reloaded = AutoModelForTokenClassification.from_pretrained(str(bundle_dir), local_files_only=True)
+    assert reloaded.config.num_labels == len(BIO_LABELS)
+
+
+def test_metrics_window_aggregation_unscorable_and_negative_separation() -> None:
+    # Overlapping window prediction resolution via midpoint proximity (zero gold info)
+    b_per = LABEL_TO_ID["B-PERSON"]
+    i_per = LABEL_TO_ID["I-PERSON"]
+    w0 = {
+        "window_index": 0, "content_start_token": 0, "content_end_token": 4,
+        "doc_token_indices": [-1, 0, 1, 2, 3, -1],
+        "offsets": [(0, 0), (0, 4), (5, 8), (9, 12), (13, 16), (0, 0)],
+        "pred_label_ids": [-100, 0, 0, b_per, 0, -100],  # edge token 3 mispredicted as O in W0
+    }
+    w1 = {
+        "window_index": 1, "content_start_token": 2, "content_end_token": 6,
+        "doc_token_indices": [-1, 2, 3, 4, 5, -1],
+        "offsets": [(0, 0), (9, 12), (13, 16), (17, 20), (21, 24), (0, 0)],
+        "pred_label_ids": [-100, b_per, i_per, 0, 0, -100],  # token 3 sits closer to W1 center!
+    }
+    spans, bio_st = aggregate_window_predictions_to_document([w0, w1])
+    assert spans == [{"start": 9, "end": 16, "label": "PERSON"}]
+    assert bio_st["raw_invalid_bio_transitions"] == 0
+
+    # Invalid BIO counting before repair
+    rep_spans, bad_st = decode_doc_bio_tokens([(0, 4)], [i_per])
+    assert bad_st["raw_invalid_bio_transitions"] == 1
+    assert rep_spans == [{"start": 0, "end": 4, "label": "PERSON"}]
+
+    # Unscorable Nemotron PASSPORT + unsupported overlap + reliable vs restricted negative FPR
+    docs = [
+        {
+            "document_id": "d_nem_pos", "source_key": "nemotron_pii", "is_negative": False, "num_windows": 1,
+            "canonical_spans": [{"start": 0, "end": 10, "label": "EMAIL"}],
+            "unsupported_spans": [{"start": 20, "end": 30}],
+            "missing_categories": ["PASSPORT"],
+            "predicted_spans": [
+                {"start": 0, "end": 10, "label": "EMAIL"},       # exact TP
+                {"start": 12, "end": 19, "label": "PASSPORT"},   # unscorable missing_category
+                {"start": 20, "end": 30, "label": "ID_NUMBER"},  # unscorable unsupported overlap
+            ],
+        },
+        {
+            "document_id": "d_gre_neg", "source_key": "gretel_finance", "is_negative": True, "num_windows": 2,
+            "canonical_spans": [], "unsupported_spans": [], "missing_categories": [],
+            "predicted_spans": [{"start": 5, "end": 12, "label": "PHONE"}],  # 1 FP on reliable negative!
+        },
+        {
+            "document_id": "d_nem_neg", "source_key": "nemotron_pii", "is_negative": True, "num_windows": 1,
+            "canonical_spans": [], "unsupported_spans": [], "missing_categories": ["PASSPORT"],
+            "predicted_spans": [],
+        },
+    ]
+    ev = evaluate_corpus_predictions(docs, bio_diagnostics=bio_st)
+    assert ev["overall"]["tp"] == 1
+    assert ev["overall"]["fp"] == 1
+    assert ev["overall"]["unscorable_predictions"]["missing_category_predictions"] == 1
+    assert ev["overall"]["unscorable_predictions"]["unsupported_overlap_predictions"] == 1
+    assert ev["overall"]["negative_document_fpr"]["reliable_negative_fpr"] == 1.0
+    assert ev["overall"]["negative_document_fpr"]["category_restricted_negative_fpr"] == 0.0
+    assert ev["by_document_length"]["long_multi_window"]["documents"] == 1
+
+
+@pytest.mark.skipif(
+    not (PII_DATA_DIR / "external/colab_training_bundle.zip").exists(),
+    reason="External Colab bundle not present in this environment.",
+)
+def test_external_dataset_loader_split_guard_and_colab_bundle() -> None:
+    with pytest.raises(ValueError, match="test splits are frozen"):
+        load_pii_window_dataset(split="test_in_domain", subset="full")
+
+    ds = load_pii_window_dataset(split="validation", subset="smoke", max_docs=5)
+    assert len(ds.document_ids) == 5 and len(ds) >= 5
+    # Verify metadata separation: dataset keys exist cleanly, collator keeps tensors clean
+    collator = PIIDynamicCollator(pad_token_id=0, max_length=384)
+    batch = collator([ds[0], ds[1]])
+    assert set(batch.keys()) == {
+        "input_ids", "attention_mask", "bio_labels", "supervision_mask",
+        "allowed_label_masks", "sequence_lengths", "metadata",
+    }
+
+    # Verify bundle excludes test partitions & raw text
+    zip_p = PII_DATA_DIR / "external/colab_training_bundle.zip"
+    with zipfile.ZipFile(zip_p, "r") as zf:
+        names = set(zf.namelist())
+        assert "bundle/data/processed/train.parquet" in names
+        assert "bundle/data/interim/validation_ground_truth.parquet" in names
+        assert "bundle/data/interim/validated_records.parquet" not in names
+        assert "bundle/data/reports/frozen_test_manifest.json" not in names
+        assert not any("test_" in n or "raw/" in n or ".env" in n for n in names)
+        manifest = json.loads(zf.read("bundle/bundle_manifest.json").decode("utf-8"))
+        assert manifest["zero_test_data_verified"] is True

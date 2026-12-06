@@ -25,3 +25,10 @@ pyarrow==26.0.1
 
 # Stage 2, Phase 2.3 (Lightweight Rust WordPiece Tokenizer Only; No PyTorch/Transformers)
 tokenizers==0.23.3
+
+# Stage 2, Phase 2.4 (Local CPU-Only Deep Learning Environment; No Local CUDA)
+# Installed CPU PyTorch wheel via: pip install torch==2.15.0+cpu --index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+transformers==5.26.0
+safetensors==0.8.0
