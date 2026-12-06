@@ -41,7 +41,8 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── __init__.py
 │   ├── config.py
 │   ├── download_data.py
-│   └── preprocess.py
+│   ├── preprocess.py
+│   └── train.py
 ├── data/
 │   ├── raw/
 │   └── processed/
@@ -49,7 +50,8 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 ├── tests/
 │   ├── test_dataset.py
 │   ├── test_environment.py
-│   └── test_preprocessing.py
+│   ├── test_preprocessing.py
+│   └── test_training.py
 ├── .env.example
 ├── .gitignore
 ├── DATASETS.md
@@ -90,7 +92,10 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1, Phase 1.3 — OCR, Preprocessing, and Data Splitting (completed with separated genuine and synthetic evaluation partitions).
-- Extracted, cleaned, privacy-masked, deduplicated, and partitioned `1,326` eligible documents (`76` excluded with documented reasons) into `E:/DocuSafe_Data_V2/processed/` (`documents.csv`, `splits.csv`, `excluded.csv`): `718` supervised training documents, `95` `validation_genuine`, `102` `test_genuine` (including `7` `Careerflow/ResumeBench` `real-anonymized` PDFs reserved strictly for final independent testing), `89` `validation_synthetic`, `186` `test_synthetic`, `51` `unknown_val`, and `85` `unknown_test`.
-- **Dataset Limitations & Attribution:** Under the non-commercial academic/portfolio scope, `RVL-CDIP` and `DocILE` were declined due to unredacted personal/payment PII and monolithic storage/license constraints, while `Careerflow/ResumeBench` (`CC-BY-4.0`) contributed `7` `real-anonymized` native PDFs strictly isolated to `test_genuine` (never training, validation, or calibration). Genuine `Invoice` evaluation and genuine `Resume` training/validation remain unrepresented and will be evaluated candidly using separated genuine vs. synthetic partitions in Phase 1.4/1.5.
-- TF-IDF feature engineering, model training, calibration, and API endpoints are not yet implemented.
+- **Current Phase:** Stage 1, Phase 1.4 — TF-IDF Feature Engineering and Classical ML Baseline Training (completed).
+- **Dataset (Phase 1.3):** `1,326` eligible documents (`76` excluded) partitioned into `E:/DocuSafe_Data_V2/processed/`: `718` `train`, `95` `validation_genuine`, `102` `test_genuine` (including `7` `Careerflow/ResumeBench` `real-anonymized` PDFs locked strictly for final independent evaluation), `89` `validation_synthetic`, `186` `test_synthetic`, `51` `unknown_val`, and `85` `unknown_test`.
+- **Training & Model Comparison (Phase 1.4):** Trained `LogisticRegression`, `MultinomialNB`, and `LinearSVC` with word-level TF-IDF (`(1, 2)`-grams, `20,000` vocabulary, sparse matrices) using 5-fold training-only `StratifiedGroupKFold` (`718` effective training docs, retaining all `16` substantive `LithiVR/Resumes` native PDFs):
+  - **Selected Baseline (`LogisticRegression`):** 5-fold CV macro-F1 `0.9970 ± 0.0037` (`0.9972` accuracy), `validation_genuine` supported macro-F1 `0.9770` (`Receipt`, `Letter`, `Form`; `0` unsupported predictions), and `validation_synthetic` supported macro-F1 `1.0000` (`Invoice`, `Receipt`, `Resume`).
+  - Intermediate `.joblib` pipelines and `training_results.json` are saved in `models/` (excluded from Git).
+- **Known Limitations:** Genuine `Invoice` evaluation and genuine `Resume` training/validation remain unrepresented (`test_genuine`, `test_synthetic`, `unknown_val`, `unknown_test`, and `Careerflow/ResumeBench` are reserved untouched for Phase 1.5).
+- Probability calibration, threshold optimization, `Unknown` detection, and FastAPI endpoints are not yet implemented.
