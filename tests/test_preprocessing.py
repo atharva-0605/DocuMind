@@ -150,7 +150,7 @@ def test_duplicate_detection_and_cross_label_conflicts() -> None:
 
 
 def test_group_aware_splits_boundaries_and_reproducibility() -> None:
-    """Verify group isolation, official test boundaries, Unknown exclusion, and synthetic restriction."""
+    """Verify group isolation, official test boundaries, Unknown exclusion, and genuine/synthetic split separation."""
     recs = []
     # 20 genuine Letter docs across 10 groups (2 docs per group) + 1 official test doc
     for g in range(10):
@@ -167,20 +167,45 @@ def test_group_aware_splits_boundaries_and_reproducibility() -> None:
                     "data_origin": "genuine",
                 }
             )
-    # Synthetic invoices (train only; official test synthetic must be excluded)
-    for i in range(4):
+    # Synthetic invoices separated by official split (train, validation_synthetic, test_synthetic)
+    for i, sp in enumerate(["test", "validation", "train", "train"]):
         recs.append(
             {
                 "document_id": f"inv_{i}",
                 "label": "Invoice",
                 "source_name": "katanaml",
                 "group_id": f"grp_inv_{i}",
-                "original_split": "test" if i == 0 else "train",
+                "original_split": sp,
                 "cleaned_text": f"Invoice {i}",
                 "extraction_method": "ocr_image",
                 "data_origin": "synthetic",
             }
         )
+    # Placeholder resumes stay train-only; any validation/test placeholder is excluded
+    recs.append(
+        {
+            "document_id": "res_ph_train",
+            "label": "Resume",
+            "source_name": "LithiVR/Resumes",
+            "group_id": "grp_ph_0",
+            "original_split": "train",
+            "cleaned_text": "Placeholder resume train",
+            "extraction_method": "native_pdf",
+            "data_origin": "placeholder",
+        }
+    )
+    recs.append(
+        {
+            "document_id": "res_ph_test",
+            "label": "Resume",
+            "source_name": "LithiVR/Resumes",
+            "group_id": "grp_ph_1",
+            "original_split": "test",
+            "cleaned_text": "Placeholder resume test",
+            "extraction_method": "native_pdf",
+            "data_origin": "placeholder",
+        }
+    )
     # Unknown docs
     for i, sp in enumerate(["validation", "test"]):
         recs.append(
@@ -202,16 +227,26 @@ def test_group_aware_splits_boundaries_and_reproducibility() -> None:
     assert excl1 == excl2
 
     by_id = {r["document_id"]: r for r in splits1}
-    # Official test preserved; sibling in same group excluded rather than leaked
-    assert by_id["let_0_0"]["split"] == "test"
-    assert "let_0_1" in {e["document_id"] for e in excl1}
-    # Synthetic restricted to train; official test synthetic excluded
-    assert "inv_0" not in by_id
-    assert all(by_id[f"inv_{i}"]["split"] == "train" for i in (1, 2, 3))
-    # Unknown kept out of train/validation/test
+    excl_map = {e["document_id"]: e["exclusion_reason"] for e in excl1}
+    # Official genuine test preserved; sibling in same group excluded rather than leaked
+    assert by_id["let_0_0"]["split"] == "test_genuine"
+    assert "let_0_1" in excl_map
+    # Synthetic routed into separated evaluation partitions and train
+    assert by_id["inv_0"]["split"] == "test_synthetic"
+    assert by_id["inv_1"]["split"] == "validation_synthetic"
+    assert by_id["inv_2"]["split"] == "train"
+    assert by_id["inv_3"]["split"] == "train"
+    # Placeholder stays train-only
+    assert by_id["res_ph_train"]["split"] == "train"
+    assert excl_map["res_ph_test"] == "placeholder_eval_excluded"
+    # Unknown kept out of known splits
     assert by_id["unk_0"]["split"] == "unknown_val"
     assert by_id["unk_1"]["split"] == "unknown_test"
-    assert all(r["split"] not in ("train", "validation", "test") for r in splits1 if r["label"] == UNKNOWN_CLASS)
+    assert all(
+        r["split"] not in ("train", "validation_genuine", "test_genuine", "validation_synthetic", "test_synthetic")
+        for r in splits1
+        if r["label"] == UNKNOWN_CLASS
+    )
 
 
 def test_processed_outputs_integration() -> None:
@@ -226,7 +261,10 @@ def test_processed_outputs_integration() -> None:
     assert excl_path.is_file()
 
     with manifest_path.open("r", encoding="utf-8", newline="") as f:
-        manifest_ids = {r["document_id"] for r in csv.DictReader(f)}
+        manifest_rows = list(csv.DictReader(f))
+    manifest_by_id = {r["document_id"]: r for r in manifest_rows}
+    manifest_ids = set(manifest_by_id.keys())
+
     with docs_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         assert tuple(reader.fieldnames or ()) == DOCUMENTS_COLUMNS
@@ -247,16 +285,33 @@ def test_processed_outputs_integration() -> None:
     assert doc_ids.isdisjoint(excl_ids)
     assert (doc_ids | excl_ids) == manifest_ids
 
-    # Zero group leakage across splits for known classes
+    # Zero group leakage and strict genuine/synthetic/ResumeBench split isolation
     origin_by_id = {r["document_id"]: r["data_origin"] for r in docs}
     known_group_splits: dict[str, set[str]] = {}
+    valid_known_splits = (
+        "train",
+        "validation_genuine",
+        "test_genuine",
+        "validation_synthetic",
+        "test_synthetic",
+    )
     for r in splits:
+        did = r["document_id"]
         if r["label"] == UNKNOWN_CLASS:
             assert r["split"] in ("unknown_val", "unknown_test")
         else:
             assert r["label"] in DOCUMENT_CLASSES
-            assert r["split"] in ("train", "validation", "test")
-            if r["split"] in ("validation", "test"):
-                assert origin_by_id[r["document_id"]] == "genuine"
+            assert r["split"] in valid_known_splits
+            origin = origin_by_id[did]
+            if r["split"] in ("validation_genuine", "test_genuine"):
+                assert origin == "genuine"
+            elif r["split"] in ("validation_synthetic", "test_synthetic"):
+                assert origin == "synthetic"
+            if origin == "placeholder":
+                assert r["split"] == "train"
+            if manifest_by_id[did]["source_name"] == "Careerflow/ResumeBench":
+                assert r["label"] == "Resume"
+                assert origin == "genuine"
+                assert r["split"] == "test_genuine"
             known_group_splits.setdefault(r["group_id"], set()).add(r["split"])
     assert all(len(s) == 1 for s in known_group_splits.values()), "Group leakage detected across splits!"

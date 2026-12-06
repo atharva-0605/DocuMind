@@ -1,6 +1,6 @@
 # DocuSafe AI — Development Roadmap
 
-> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Phase 1.4/1.5 five-class genuine evaluation remains blocked on `Invoice` and `Resume` genuine data).
+> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Phase 1.3 completed with `1,326` eligible documents across separated genuine and synthetic evaluation partitions plus `7` `Careerflow/ResumeBench` independent `test_genuine` PDFs, ready for Phase 1.4/1.5).
 
 ## Stage 1 — Machine Learning
 

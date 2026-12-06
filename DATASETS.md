@@ -27,6 +27,7 @@
 | **Receipt** | `AyoubChLin/Company-document-dataset-v2` (`receipt`, USA/UK) | 50 | PDF | https://huggingface.co/datasets/AyoubChLin/Company-document-dataset-v2 | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) — Commercial & public deployment allowed |
 | **Resume** | `sukhrobnurali/resume-parsing-vision` (English, 1 page/doc) | 234 | JPG | https://huggingface.co/datasets/sukhrobnurali/resume-parsing-vision | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) — Commercial & public deployment allowed with attribution |
 | **Resume** | `LithiVR/Resumes` | 16 | PDF | https://huggingface.co/datasets/LithiVR/Resumes | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) — Commercial & public deployment allowed |
+| **Resume** | `Careerflow/ResumeBench` (`real-anonymized` subset only) | 7 | PDF | https://huggingface.co/datasets/Careerflow/ResumeBench | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) — Attribution required; isolated strictly to `test_genuine` (independent final evaluation only) |
 | **Letter** | SEC EDGAR Staff Comment Letters (`UPLOAD`) | 190 | PDF | https://www.sec.gov/edgar/searchedgar/companysearch | Public Domain ([17 U.S.C. § 105](https://www.law.cornell.edu/uscode/text/17/105)) — Unrestricted |
 | **Letter** | Federal Reserve Supervision & Regulation (`SR Letters`) | 60 | PDF | https://www.federalreserve.gov/supervisionreg/srletters/srletters.htm | Public Domain ([17 U.S.C. § 105](https://www.law.cornell.edu/uscode/text/17/105)) — Unrestricted |
 | **Form** | U.S. OPM Standard & Optional Forms | 66 | PDF | https://www.opm.gov/forms/standard-forms/ | Public Domain ([17 U.S.C. § 105](https://www.law.cornell.edu/uscode/text/17/105)) — Unrestricted |
@@ -47,12 +48,12 @@
 
 - **Invoice:** 250 (`jpg`: 146, `pdf`: 90, `png`: 14)
 - **Receipt:** 250 (`jpg`: 200, `pdf`: 50)
-- **Resume:** 250 (`jpg`: 234, `pdf`: 16)
+- **Resume:** 257 (`jpg`: 234, `pdf`: 23, including 7 `Careerflow/ResumeBench` `real-anonymized` PDFs)
 - **Letter:** 250 (`pdf`: 250)
 - **Form:** 250 (`jpg`: 184, `pdf`: 66)
-- **Known Subtotal:** 1,250
+- **Known Subtotal:** 1,257
 - **Unknown (Evaluation Only):** 145 (`pdf`: 72, `jpg`: 73) across `scientific_articles` (62), `financial_reports` (43), `patents` (18), `government_tenders` (8), `manuals` (8), `laws_and_regulations` (6)
-- **Total Acquired:** 1,395 documents
+- **Total Acquired:** 1,402 documents
 
 ## Known Limitations & Privacy Considerations
 
@@ -65,28 +66,30 @@
 
 During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was classified by `data_origin`:
 
-- **Genuine (626 raw):** `Voxel51/consolidated_receipt_dataset` (`Receipt`, 100), SEC EDGAR `UPLOAD` (`Letter`, 190), Federal Reserve `SR Letters` (`Letter`, 60), U.S. OPM Forms (`Form`, 66), `jbarrow/CommonForms` (`Form`, 65), `docling-project/DocLayNet-v1.2` (`Unknown`, 145).
+- **Genuine (633 raw):** `Voxel51/consolidated_receipt_dataset` (`Receipt`, 100), SEC EDGAR `UPLOAD` (`Letter`, 190), Federal Reserve `SR Letters` (`Letter`, 60), U.S. OPM Forms (`Form`, 66), `jbarrow/CommonForms` (`Form`, 65), `docling-project/DocLayNet-v1.2` (`Unknown`, 145), and `Careerflow/ResumeBench` `real-anonymized` (`Resume`, 7 — evaluation-only).
 - **Synthetic (753 raw):** `katanaml-org/invoices-donut-data-v1` (100 — upstream Mendeley `10.17632/tnj49gpmtz.2` consists of Python-generated synthetic invoices), `drew-ipp/invoice-extraction-benchmark` (100), `AyoubChLin/Company-document-dataset-v2` (50 invoice, 50 receipt), `albertobarnabo/synthetic-receipts-ocr` (100), `sukhrobnurali/resume-parsing-vision` (234), `hyturing/US_tax_forms_donut` (119 NIST-filled synthetic tax forms).
 - **Placeholder (16 raw):** `LithiVR/Resumes` (16 template resumes with placeholder contacts such as `First Last` and `(123) 456-7890`).
 
 ### Partitioning Rules & Outcomes
 
-- Synthetic and placeholder documents are strictly restricted to `train`; synthetic/placeholder samples from official `validation` or `test` splits (`282` documents) were excluded (`synthetic_official_eval_boundary_excluded`) to preserve official evaluation boundaries without leaking synthetic data into genuine evaluation.
-- Quality, page-limit (`>20` pages), and lightweight English checks excluded `69` additional documents (`empty_text`: 25, `non_english_language`: 20, `insufficient_text`: 16, `exceeds_page_limit`: 8).
-- **Eligible Processed Dataset (`1,044` documents in `E:/DocuSafe_Data_V2/processed/`):**
-  - `Invoice`: `94` (`train`: 94 synthetic; `validation`: 0; `test`: 0)
-  - `Receipt`: `177` (`train`: 14 genuine + 109 synthetic = 123; `validation`: 27 genuine; `test`: 27 genuine)
-  - `Resume`: `188` (`train`: 172 synthetic + 16 placeholder = 188; `validation`: 0; `test`: 0)
-  - `Letter`: `245` (`train`: 171 genuine; `validation`: 37 genuine; `test`: 37 genuine)
-  - `Form`: `204` (`train`: 48 genuine + 94 synthetic = 142; `validation`: 31 genuine; `test`: 31 genuine)
-  - `Unknown`: `136` (`unknown_val`: 51 genuine; `unknown_test`: 85 genuine)
-- **Calibration Strategy for Phase 1.5:** Because genuine validation subsets contain 27–37 documents for supported classes, Phase 1.5 should use training-only out-of-fold (OOF) probability calibration (e.g., group-aware cross-validation on `train`) rather than splitting `validation` into tiny sub-partitions.
+- **Genuine vs. Synthetic Evaluation Separation:**
+  - `train` (`718` docs) preserves all existing usable training documents across all 5 classes (`placeholder` resumes remain strictly restricted to `train`).
+  - `validation_genuine` (`95`) and `test_genuine` (`102`) isolate genuine evaluation documents (`Receipt`, `Letter`, `Form`, plus the `7` `Careerflow/ResumeBench` `real-anonymized` native PDFs strictly locked to `test_genuine` for final independent evaluation only — never training, validation, or threshold calibration).
+  - `validation_synthetic` (`89`) and `test_synthetic` (`186`) isolate recovered synthetic official evaluation splits without leaking synthetic documents into genuine evaluation or moving official `validation`/`test` splits into `train`.
+  - `unknown_val` (`51`) and `unknown_test` (`85`) preserve held-out `Unknown` evaluation partitions.
+- **Quality, Language & Deduplication Filtering (`76` excluded out of `1,402`):** `empty_text`: 25, `non_english_language`: 22, `insufficient_text`: 20, `exceeds_page_limit`: 8, `exact_text_duplicate`: 1 (verified `0` cross-split `group_id` leaks and `0` official boundary violations).
+- **Eligible Processed Dataset (`1,326` documents in `E:/DocuSafe_Data_V2/processed/`):**
+  - `Invoice` (`245`): `94` `train` (synthetic), `28` `validation_synthetic`, `123` `test_synthetic`, `0` genuine eval.
+  - `Receipt` (`218`): `123` `train` (`14` genuine + `109` synthetic), `27` `validation_genuine`, `27` `test_genuine`, `33` `validation_synthetic`, `8` `test_synthetic`.
+  - `Resume` (`253`): `188` `train` (`172` synthetic + `16` placeholder), `28` `validation_synthetic`, `30` `test_synthetic`, `7` `test_genuine` (`Careerflow/ResumeBench` final-eval-only).
+  - `Letter` (`245`): `171` `train` (genuine), `37` `validation_genuine`, `37` `test_genuine`.
+  - `Form` (`229`): `142` `train` (`48` genuine + `94` synthetic), `31` `validation_genuine`, `31` `test_genuine`, `25` `test_synthetic`.
+  - `Unknown` (`136`): `51` `unknown_val` (genuine), `85` `unknown_test` (genuine).
+- **Calibration Strategy for Phase 1.5:** Because genuine validation subsets contain `27–37` documents for supported classes and `0` genuine validation documents for `Invoice`/`Resume`, Phase 1.5 uses training-only out-of-fold (OOF) calibration on `train` plus `validation_genuine` / `validation_synthetic` / `unknown_val` validation checks without touching `test_genuine` (including `Careerflow/ResumeBench`).
 - **Privacy Note:** `clean_and_mask_text` applies conservative regex masking (`[EMAIL]`, `[PHONE]`, `[PAN]`, `[SSN]`, `[IBAN]`, `[CARD]`), which reduces recognizable PII exposure in processed CSVs but does not guarantee complete anonymization.
-- **Evaluation Coverage Blocker (Unresolved):** `Invoice` (`94` synthetic train) and `Resume` (`172` synthetic + `16` placeholder train) currently have **zero genuine training, validation, or test samples** in `E:/DocuSafe_Data_V2`.
-  - **Academic-Scope Reassessment (`RVL-CDIP` & `DocILE`):** Under the revised non-commercial academic scope, `RVL-CDIP` (`aharley/rvl_cdip`) was halted due to unredacted personal PII in `Resume` scans on unencrypted storage, `36.10 GiB` monolithic `.tar.gz` sequential transfer constraints, and UCSF Fair Use / non-redistribution limits. `DocILE` (`docile.rossum.ai`) was reconsidered solely as a non-commercial research alternative for genuine `Invoice` PDFs, but was not requested or downloaded because its unredacted payment/bank/personal PII on unencrypted storage and monolithic `>100 MB` ZIP distribution (`labeled-trainval.zip`) remain unresolved.
-  - **Other Invoice candidates previously audited (rejected):** `Lukaszl/clearocr-invoice-document-ai`, `mychen76/invoices-and-receipts_ocr_v1`, `wizenheimer/invoices_receipts_ocr_v1`, `Winuim/invoice-sft-dataset`, `GokulRajaR/invoice-ocr-json`, `kaustubh049/invoice-ocr-dataset`, `Navneetkumar11/rvl-cdip-invoice-extracted`, `jstray/deepform`, `Divya52/indian-gst-invoices`, `SalorWorks/shopify-invoice-test-pack`, `Zenodo 7213544` & `6371710` (Portuguese), `Zenodo 5113009` MIDD (IOB text only), `Zenodo 6373179` IDSEM (`30.9 GB`), `DocumentCloud`, `Kleister`, `XFUND`, `SROIE`/`CORD`/`WildReceipt`/`CORU` (receipts), `mouadhamri/invoice_dataset`, `Ananthu01/7000_invoice_images_with_json_1`, and `Archive.org` (`<20` modern items).
-  - **Resume candidates audited:** `Careerflow/ResumeBench` (`CC-BY-4.0`; authenticated HF public subset has `7` `real-anonymized` evaluation-only PDFs + `2` handwritten + `11` synthetic, kept reserved for potential independent evaluation only and NOT downloaded/used for training or validation; full benchmark requires a commercial agreement and is not used here), plus previously rejected unauthorized scraped/synthetic/non-English sets (`srbhr/Resume-Project-Dataset`, `yashpwr/resume-ner-training-data`, `florex/resume_corpus`, `CareerCorpus`, `Neuralframe AI`, `sumin-yu/PopResume`, `PassbyGrocer/resume-ner`, `Majinuub/Resume_Parsing`, `netsol/resume-score-details`, `datasetmaster/resumes`, `capitaletech/real-resumes-section-detection-annotations`).
-- **Manual Actions / Next Options:** (1) Approve an encrypted storage / image-level PII redaction workflow if historical non-commercial datasets (`RVL-CDIP` or `DocILE`) are to be processed locally for academic experimentation (still restricted from public deployment/redistribution); (2) reserve the `7` `Careerflow/ResumeBench` `real-anonymized` PDFs strictly for final evaluation alongside any consented/anonymized resumes; (3) supply a small authorized, PII-redacted set of modern English invoices and consented anonymized resumes for unrestricted local + portfolio demonstration.
+- **Documented Limitations & Attribution:**
+  - `Invoice` has `0` genuine training/validation/test documents (`RVL-CDIP` and `DocILE` remain excluded due to unredacted personal/payment PII on unencrypted storage and monolithic redistribution limits), so `Invoice` metrics reflect synthetic generalization only.
+  - `Resume` has `0` genuine training/validation documents and relies on `7` `Careerflow/ResumeBench` (`CC-BY-4.0`, Careerflow) `real-anonymized` PDFs strictly as an independent final `test_genuine` probe; a full commercial/public-scale `ResumeBench` license was not used.
 
 ## Acquisition & Preprocessing Instructions
 
@@ -95,6 +98,7 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
 
    ```powershell
    .\.venv\Scripts\python.exe -m ml.download_data
+   .\.venv\Scripts\python.exe -m ml.download_data --resumebench-real
    ```
 
 3. Run OCR, cleaning, deduplication, and group-aware partitioning:

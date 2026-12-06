@@ -131,6 +131,7 @@ def classify_data_origin(source_name: str) -> str:
         "U.S. OPM Standard & Optional Forms",
         "jbarrow/CommonForms",
         "docling-project/DocLayNet-v1.2",
+        "Careerflow/ResumeBench",
     )
     synthetic_prefixes = (
         "katanaml-org/invoices-donut-data-v1",
@@ -543,25 +544,82 @@ def _assign_group_aware_splits(
         genuine_val_groups: list[tuple[str, list[dict[str, str]]]] = []
         genuine_free_groups: list[tuple[str, list[dict[str, str]]]] = []
         synthetic_train_groups: list[tuple[str, list[dict[str, str]]]] = []
+        synthetic_val_groups: list[tuple[str, list[dict[str, str]]]] = []
+        synthetic_test_groups: list[tuple[str, list[dict[str, str]]]] = []
 
         for gid in sorted(groups):
             grp = groups[gid]
             origins = {r["data_origin"] for r in grp}
             orig_splits = {r["original_split"] for r in grp}
 
-            # If a group mixes genuine and synthetic, treat conservatively or isolate.
-            if origins <= {"synthetic", "placeholder"}:
-                if orig_splits & {"test", "validation"}:
-                    for r in grp:
+            # Keep placeholder documents strictly restricted to training (never validation/test).
+            if origins == {"placeholder"}:
+                kept_train = []
+                for r in grp:
+                    if r.get("original_split") in ("validation", "test"):
                         extra_excluded.append(
                             {
                                 "document_id": r["document_id"],
                                 "label": label,
-                                "exclusion_reason": "synthetic_official_eval_boundary_excluded",
+                                "exclusion_reason": "placeholder_eval_excluded",
+                            }
+                        )
+                    else:
+                        kept_train.append(r)
+                if kept_train:
+                    synthetic_train_groups.append((gid, kept_train))
+                continue
+
+            # Synthetic groups stay strictly separated into train, validation_synthetic, and test_synthetic.
+            if origins <= {"synthetic", "placeholder"}:
+                if "placeholder" in origins:
+                    for r in grp:
+                        if r["data_origin"] == "placeholder" and r.get("original_split") not in ("validation", "test"):
+                            synthetic_train_groups.append((gid, [r]))
+                        else:
+                            extra_excluded.append(
+                                {
+                                    "document_id": r["document_id"],
+                                    "label": label,
+                                    "exclusion_reason": "mixed_placeholder_synthetic_group_excluded",
+                                }
+                            )
+                    continue
+
+                if orig_splits <= {"train", "unspecified"}:
+                    synthetic_train_groups.append((gid, grp))
+                elif orig_splits == {"validation"}:
+                    synthetic_val_groups.append((gid, grp))
+                elif orig_splits == {"test"}:
+                    synthetic_test_groups.append((gid, grp))
+                elif orig_splits & {"train", "unspecified"}:
+                    # Preserve existing train documents and exclude conflicting recovered eval documents.
+                    train_docs = [r for r in grp if r.get("original_split") in ("train", "unspecified", "")]
+                    eval_docs = [r for r in grp if r.get("original_split") in ("validation", "test")]
+                    if train_docs:
+                        synthetic_train_groups.append((gid, train_docs))
+                    for r in eval_docs:
+                        extra_excluded.append(
+                            {
+                                "document_id": r["document_id"],
+                                "label": label,
+                                "exclusion_reason": "synthetic_group_crossed_train_boundary",
                             }
                         )
                 else:
-                    synthetic_train_groups.append((gid, grp))
+                    # Group crosses validation and test: keep test only, exclude validation.
+                    test_docs = [r for r in grp if r.get("original_split") == "test"]
+                    val_docs = [r for r in grp if r.get("original_split") != "test"]
+                    if test_docs:
+                        synthetic_test_groups.append((gid, test_docs))
+                    for r in val_docs:
+                        extra_excluded.append(
+                            {
+                                "document_id": r["document_id"],
+                                "label": label,
+                                "exclusion_reason": "group_crossed_test_boundary",
+                            }
+                        )
                 continue
 
             if "uncertain" in origins:
@@ -609,16 +667,22 @@ def _assign_group_aware_splits(
             else:
                 genuine_free_groups.append((gid, grp))
 
-        # Assign locked official genuine test/val and synthetic train groups
+        # Assign locked official genuine test/val, synthetic train/val/test groups
         for gid, grp in genuine_test_groups:
             for r in grp:
-                split_rows.append({"document_id": r["document_id"], "label": label, "group_id": gid, "split": "test"})
+                split_rows.append({"document_id": r["document_id"], "label": label, "group_id": gid, "split": "test_genuine"})
         for gid, grp in genuine_val_groups:
             for r in grp:
-                split_rows.append({"document_id": r["document_id"], "label": label, "group_id": gid, "split": "validation"})
+                split_rows.append({"document_id": r["document_id"], "label": label, "group_id": gid, "split": "validation_genuine"})
         for gid, grp in synthetic_train_groups:
             for r in grp:
                 split_rows.append({"document_id": r["document_id"], "label": label, "group_id": gid, "split": "train"})
+        for gid, grp in synthetic_val_groups:
+            for r in grp:
+                split_rows.append({"document_id": r["document_id"], "label": label, "group_id": gid, "split": "validation_synthetic"})
+        for gid, grp in synthetic_test_groups:
+            for r in grp:
+                split_rows.append({"document_id": r["document_id"], "label": label, "group_id": gid, "split": "test_synthetic"})
 
         # Distribute genuine free groups (~70% train / ~15% val / ~15% test of class total,
         # accounting for locked test/val/synthetic counts and keeping source diversity).
@@ -660,10 +724,10 @@ def _assign_group_aware_splits(
                 val_acc = 0
                 for gid, grp in ordered_free:
                     if test_acc < need_test:
-                        target_split = "test"
+                        target_split = "test_genuine"
                         test_acc += len(grp)
                     elif val_acc < need_val:
-                        target_split = "validation"
+                        target_split = "validation_genuine"
                         val_acc += len(grp)
                     else:
                         target_split = "train"
@@ -737,18 +801,18 @@ def run_preprocessing(
         m["data_origin"] = origin
         origin_counts[origin] += 1
 
-        # Pre-filter synthetic/placeholder samples locked to official validation/test splits
-        # so we preserve official boundaries without wasting OCR time on unusable rows.
+        # Pre-filter placeholder samples locked to official validation/test splits
+        # (placeholder resumes are train-only and not meaningful evaluation data).
         if (
             m["label"] != UNKNOWN_CLASS
-            and origin in ("synthetic", "placeholder")
+            and origin == "placeholder"
             and m.get("original_split") in ("test", "validation")
         ):
             excluded_rows.append(
                 {
                     "document_id": m["document_id"],
                     "label": m["label"],
-                    "exclusion_reason": "synthetic_official_eval_boundary_excluded",
+                    "exclusion_reason": "placeholder_eval_excluded",
                 }
             )
             continue

@@ -83,6 +83,7 @@ class CandidateDoc:
     inline_b64: str | None = None
     user_agent: str = DEFAULT_UA
     request_delay: float = 0.0
+    extra_headers: tuple[tuple[str, str], ...] = ()
 
 
 class BudgetTracker:
@@ -122,13 +123,17 @@ def fetch_bytes(
     user_agent: str = DEFAULT_UA,
     timeout: int = 25,
     retries: int = 2,
+    extra_headers: dict[str, str] | None = None,
 ) -> bytes:
     """Download URL bytes while enforcing the shared network download budget."""
     tracker.check_budget()
     last_err: Exception | None = None
+    headers = {"User-Agent": user_agent}
+    if extra_headers:
+        headers.update(extra_headers)
     for attempt in range(retries + 1):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = resp.read()
             tracker.add_bytes(len(data))
@@ -145,9 +150,10 @@ def fetch_json(
     tracker: BudgetTracker,
     *,
     user_agent: str = DEFAULT_UA,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict | list:
     """Fetch and decode a JSON endpoint within the network budget."""
-    raw = fetch_bytes(url, tracker, user_agent=user_agent)
+    raw = fetch_bytes(url, tracker, user_agent=user_agent, extra_headers=extra_headers)
     return json.loads(raw.decode("utf-8"))
 
 
@@ -240,7 +246,7 @@ class ManifestStore:
             if sha256 in self.seen_sha256:
                 return False
 
-            folder = RAW_DATA_DIR / CLASS_FOLDER[cand.label]
+            folder = self.data_dir / "raw" / CLASS_FOLDER[cand.label]
             folder.mkdir(parents=True, exist_ok=True)
             doc_num = self._next_idx
             self._next_idx += 1
@@ -896,7 +902,13 @@ def _download_and_store_one(
     if cand.inline_b64 is not None:
         raw_bytes = base64.b64decode(cand.inline_b64)
     elif cand.fetch_url is not None:
-        raw_bytes = fetch_bytes(cand.fetch_url, tracker, user_agent=cand.user_agent)
+        headers = dict(cand.extra_headers) if cand.extra_headers else None
+        raw_bytes = fetch_bytes(
+            cand.fetch_url,
+            tracker,
+            user_agent=cand.user_agent,
+            extra_headers=headers,
+        )
     else:
         return False
 
@@ -994,6 +1006,94 @@ def acquire_all(
     return summary
 
 
+def _read_hf_token() -> str:
+    """Load the active Hugging Face access token from env or local cache without logging it."""
+    env_tok = os.environ.get("HF_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    token_path = Path.home() / ".cache" / "huggingface" / "token"
+    if token_path.is_file():
+        tok = token_path.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    raise RuntimeError("No authenticated Hugging Face token found in HF_TOKEN or local HF cache.")
+
+
+def collect_resumebench_real(tracker: BudgetTracker, token: str) -> list[CandidateDoc]:
+    """Selectively collect only genuine anonymized ('real-anonymized') PDFs from ResumeBench."""
+    src = "Careerflow/ResumeBench"
+    dataset_url = f"https://huggingface.co/datasets/{src}"
+    auth_headers = {"Authorization": f"Bearer {token}"}
+    jsonl_url = f"{dataset_url}/resolve/main/test.jsonl"
+    raw_jsonl = fetch_bytes(jsonl_url, tracker, extra_headers=auth_headers)
+
+    cands: list[CandidateDoc] = []
+    for line in raw_jsonl.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        if rec.get("source") != "real-anonymized":
+            continue
+        files_obj = rec.get("files") or {}
+        pdf_path = rec.get("pdf_path") or files_obj.get("pdf")
+        if not pdf_path:
+            continue
+        resume_id = str(rec.get("resume_id") or rec.get("id") or Path(pdf_path).stem)
+        encoded_path = "/".join(urllib.parse.quote(seg) for seg in pdf_path.split("/"))
+        cands.append(
+            CandidateDoc(
+                label="Resume",
+                source_name=src,
+                source_url=dataset_url,
+                source_sample_id=pdf_path,
+                original_split="test",
+                group_id=f"resumebench:{resume_id}",
+                license_name="CC-BY-4.0",
+                usage_status="evaluation_only_with_attribution",
+                fetch_url=f"{dataset_url}/resolve/main/{encoded_path}",
+                extra_headers=(("Authorization", f"Bearer {token}"),),
+            )
+        )
+    return cands
+
+
+def acquire_resumebench_real(
+    data_dir: Path = DATA_DIR,
+    budget_bytes: int = DOWNLOAD_BUDGET_BYTES,
+) -> dict:
+    """Selectively download only genuine anonymized Careerflow/ResumeBench test PDFs."""
+    start_time = time.monotonic()
+    token = _read_hf_token()
+    tracker = BudgetTracker(budget_bytes)
+    manifest = ManifestStore(data_dir)
+    (data_dir / "raw" / CLASS_FOLDER["Resume"]).mkdir(parents=True, exist_ok=True)
+    (data_dir / "processed").mkdir(parents=True, exist_ok=True)
+
+    cands = collect_resumebench_real(tracker, token)
+    pending = [c for c in cands if not manifest.has_sample(c.source_name, c.source_sample_id)]
+    added_count = 0
+    for cand in pending:
+        if _download_and_store_one(cand, manifest, tracker):
+            added_count += 1
+    manifest.save()
+
+    summary = {
+        "candidates_found": len(cands),
+        "pending": len(pending),
+        "added": added_count,
+        "resume_total": manifest.counts_by_label.get("Resume", 0),
+        "total_documents": len(manifest.rows),
+        "bytes_downloaded": tracker.bytes_downloaded,
+        "duplicates_skipped": tracker.duplicates_skipped,
+        "corrupt_rejected": tracker.corrupt_rejected,
+        "elapsed_seconds": round(time.monotonic() - start_time, 2),
+    }
+    print("=== ResumeBench Genuine Acquisition Summary ===")
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -1004,5 +1104,13 @@ if __name__ == "__main__":
         default=DOWNLOAD_BUDGET_BYTES,
         help="Maximum network download budget in bytes for this run.",
     )
+    parser.add_argument(
+        "--resumebench-real",
+        action="store_true",
+        help="Selectively acquire only genuine anonymized PDFs from Careerflow/ResumeBench.",
+    )
     args = parser.parse_args()
-    acquire_all(budget_bytes=args.budget_bytes)
+    if args.resumebench_real:
+        acquire_resumebench_real(budget_bytes=args.budget_bytes)
+    else:
+        acquire_all(budget_bytes=args.budget_bytes)
