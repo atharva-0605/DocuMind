@@ -159,9 +159,20 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
   - `ai4privacy/pii-masking-openpii-1m` (`CC-BY-4.0` card, `rev: ecfdc547`, bounded EN validation slice `963` eligible): isolated **`test_source_heldout` only** (unseen publisher; missing `DOB`/`BANK_ACCOUNT`).
   - `somukandula/maskara-indian-pii-200k` (`MIT`, `rev: 0146bc56`, `template_disjoint_eval` `en-IN`/`en-US` `775` eligible): isolated **`test_indian_stress` only** (`real_world_eval` excluded; preserves unsupported `AADHAAR`, `PAN_CARD`, `UPI_ID` separately).
 - **Partitions & Integrity (`frozen_test_manifest.json` SHA-256 `1ad721f73556479c25e5bb5329c9eef79d9a3322ec82019f7f3409c02ad414ad`):** `train = 19,943`, `validation = 3,464`, `test_in_domain = 4,095`, `test_template_heldout = 381`, `test_source_heldout = 963`, `test_indian_stress = 775` (includes `5,010` regex-screened zero-PII negative records; `0` train/test exact, template, or held-out `document_type` leaks).
-- **Re-Running PII Acquisition:**
+- **Re-Running PII Acquisition & Phase 2.3 Preprocessing:**
 
   ```powershell
   .\.venv\Scripts\python.exe -u -m ml.pii.acquire_data
+  .\.venv\Scripts\python.exe -u -m ml.pii.preprocess
   .\.venv\Scripts\python.exe -m pytest -v
   ```
+
+---
+
+## Stage 2 Phase 2.3 Preprocessed Training/Validation Data (`E:/DocuSafe_PII_Data/processed`)
+
+- **Strict Isolation:** Only `train` (`19,943` docs -> `27,169` windows, `28.86 MiB` ZSTD Parquet) and `validation` (`3,464` docs -> `4,692` windows, `4.96 MiB` ZSTD Parquet) are preprocessed; all four frozen evaluation partitions (`test_in_domain`, `test_template_heldout`, `test_source_heldout`, `test_indian_stress`) and `reports/frozen_test_manifest.json` (`1ad721f73556479c25e5bb5329c9eef79d9a3322ec82019f7f3409c02ad414ad`) remain untouched.
+- **Tokenizer Cache (`0.619 MiB`):** Pinned `distilbert/distilbert-base-cased` (`rev 6ea81172465e8b0ad3fddeed32b986cdcdcffcf0`, `tokenizer.json`, `tokenizer_config.json`, `vocab.txt` only — zero model weights, zero PyTorch dependency).
+- **Reconciliation & Audit Fidelity (`100%` Exact Accounting):** `30,000` raw records (`206,739` raw annotations) -> `-713` OpenPII merged sub-spans = `206,026` (`104,027` canonical + `101,999` unsupported) -> `-212` overlapping canonical dropped (`206` Gretel + `6` Maskara) - `374` unverified negatives (`818` unsupported) - `5` exact duplicates (`7` canonical, `3` unsupported) = **`29,621` surviving records with `204,986` surviving annotations (`103,808` canonical + `101,178` unsupported)**.
+- **OpenPII-1M Licensing Audit (`openpii_license_audit.json`):** Verified at pinned revision `ecfdc547` (`yaml license: other`, `license_name: cc-by-4.0`, README explicitly `CC-BY-4.0` synthetic-only with no separate conflicting license file).
+- **Subsets & Schema Contract:** See [docs/pii_preprocessing.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_preprocessing.md) and [docs/pii_training_data_contract.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_training_data_contract.md).

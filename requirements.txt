@@ -22,3 +22,6 @@ httpx==0.29.0
 
 # Stage 2, Phase 2.2 (Lightweight Parquet Dataset Acquisition)
 pyarrow==26.0.1
+
+# Stage 2, Phase 2.3 (Lightweight Rust WordPiece Tokenizer Only; No PyTorch/Transformers)
+tokenizers==0.23.3
