@@ -19,3 +19,6 @@ python-multipart==0.0.34
 pydantic==2.14.4
 pydantic-settings==2.16.4
 httpx==0.29.0
+
+# Stage 2, Phase 2.2 (Lightweight Parquet Dataset Acquisition)
+pyarrow==26.0.1

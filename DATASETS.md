@@ -147,3 +147,21 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
   .\.venv\Scripts\python.exe -u -m ml.preprocess_v3
   .\.venv\Scripts\python.exe -m pytest -v
   ```
+
+---
+
+## Stage 2 PII Detection Dataset (`E:/DocuSafe_PII_Data`, Phase 2.2)
+
+- **Separate Workspace:** Stored entirely outside Git under `PII_DATA_DIR` (`E:/DocuSafe_PII_Data/{raw,interim,reports}`) leaving Stage 1 `E:/DocuSafe_Data_V2` and `E:/DocuSafe_Data_V3` completely untouched.
+- **Acquired & Verified Sources (`30,000` Acquired -> `29,621` Eligible, `355.79 MiB` Total Disk):**
+  - `nvidia/Nemotron-PII` (`CC-BY-4.0`, `rev: b70ffaf5`, `17,964` eligible): `train = 12,987`, `validation = 2,232`, `test_in_domain = 2,651`, `test_template_heldout = 94`. *(Resolved `100k/100k` actual HF Parquet vs `50k/50k` README card count).*
+  - `gretelai/synthetic_pii_finance_multilingual` (`Apache-2.0`, `rev: 7b844d16`, English shards only `25.86 MiB`, `9,919` eligible): `train = 6,956`, `validation = 1,232`, `test_in_domain = 1,444`, `test_template_heldout = 287`.
+  - `ai4privacy/pii-masking-openpii-1m` (`CC-BY-4.0` card, `rev: ecfdc547`, bounded EN validation slice `963` eligible): isolated **`test_source_heldout` only** (unseen publisher; missing `DOB`/`BANK_ACCOUNT`).
+  - `somukandula/maskara-indian-pii-200k` (`MIT`, `rev: 0146bc56`, `template_disjoint_eval` `en-IN`/`en-US` `775` eligible): isolated **`test_indian_stress` only** (`real_world_eval` excluded; preserves unsupported `AADHAAR`, `PAN_CARD`, `UPI_ID` separately).
+- **Partitions & Integrity (`frozen_test_manifest.json` SHA-256 `1ad721f73556479c25e5bb5329c9eef79d9a3322ec82019f7f3409c02ad414ad`):** `train = 19,943`, `validation = 3,464`, `test_in_domain = 4,095`, `test_template_heldout = 381`, `test_source_heldout = 963`, `test_indian_stress = 775` (includes `5,010` regex-screened zero-PII negative records; `0` train/test exact, template, or held-out `document_type` leaks).
+- **Re-Running PII Acquisition:**
+
+  ```powershell
+  .\.venv\Scripts\python.exe -u -m ml.pii.acquire_data
+  .\.venv\Scripts\python.exe -m pytest -v
+  ```

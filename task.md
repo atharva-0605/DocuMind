@@ -19,7 +19,7 @@
 ## Stage 2 — Deep Learning (Sensitive Information Detection)
 
 - [x] Phase 2.1: Project initialization, entity schema and dataset research.
-- [ ] Phase 2.2: Dataset acquisition and organization.
+- [x] Phase 2.2: Dataset acquisition and organization.
 - [ ] Phase 2.3: Data preprocessing, tokenization and label alignment.
 - [ ] Phase 2.4: Baseline development and DistilBERT fine-tuning.
 - [ ] Phase 2.5: Model evaluation and reliability improvement.

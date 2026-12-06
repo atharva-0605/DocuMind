@@ -21,7 +21,7 @@
 | 11 | **Dataturks Resume NER** | Web-scraped (Kaggle mirrors) | Kaggle mirrors | **Unknown / Unspecified** | **Real unredacted resumes scraped from Indeed** | `~220–420` resumes | Single file | Doccano/char spans | `Name`, `Email`, `Location` | **REJECT (Privacy & License Risk)** — real personal PII without consent |
 | 12 | **`bigcode/bigcode-pii-dataset`** | BigCode | [HF BigCode PII](https://huggingface.co/datasets/bigcode/bigcode-pii-dataset) | Manual Gated Terms (PII removal research only, zero sharing) | Source code snippets | Gated | Gated | Code spans | Names, Emails, IPs, Secrets | **REJECT** (Gated + source-code domain mismatch) |
 
-*(Note: All dataset metadata downloaded on 2026-12-06 stayed well within research caps; zero full datasets downloaded.)*
+*(Note: Phase 2.2 verification on 2026-12-06 acquired selective subsets (`323.38 MiB` raw transferred -> `29,621` eligible records in `E:/DocuSafe_PII_Data`) resolving `Nemotron-PII`'s `100k/100k` actual Parquet rows vs `50k/50k` card prose and `Nemotron`'s lack of `PASSPORT` labels — see [docs/pii_dataset_acquisition.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_dataset_acquisition.md).)*
 
 ---
 
