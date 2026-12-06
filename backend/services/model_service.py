@@ -11,6 +11,7 @@ import pytesseract
 
 from backend.config import Settings
 from ml.config import DOCUMENT_CLASSES, UNKNOWN_CLASS
+from ml.predict_v3 import load_verified_v3_predictor
 from ml.rejection import load_verified_predictor
 
 
@@ -41,12 +42,13 @@ class ModelService:
         return self.ocr_available
 
     def load_active_model(self) -> None:
-        """Load and verify the active Version 2 predictor once during application startup.
+        """Load and verify the active predictor (Version 2 or Version 3) once during startup.
 
-        Never silently falls back to Version 1 if Version 2 verification fails.
+        Never silently falls back to Version 1 or another unverified model if verification fails.
         """
         t0 = time.perf_counter()
         self.predictor_bundle = None
+        self.reliability_meta = {}
         self.model_loaded = False
         self.integrity_verified = False
         self.startup_error = None
@@ -57,12 +59,19 @@ class ModelService:
         manifest_path = models_dir / "active_model.json"
         if not manifest_path.is_file():
             self.startup_error = "Active model manifest is missing."
+            self.model_load_time_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return
 
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.active_manifest = manifest
             active_ver = str(manifest.get("active_model_version", ""))
+            if active_ver not in ("v2", "v3"):
+                self.startup_error = (
+                    f"Active model version '{active_ver or 'unset'}' is not permitted; "
+                    f"expected '{self.settings.expected_active_version}'."
+                )
+                return
             if active_ver != self.settings.expected_active_version:
                 self.startup_error = (
                     f"Expected active model version '{self.settings.expected_active_version}', "
@@ -84,9 +93,26 @@ class ModelService:
                 self.startup_error = "Configured artifact directory falls outside models root."
                 return
 
-            bundle = load_verified_predictor(candidate_dir)
+            if active_ver == "v2":
+                bundle = load_verified_predictor(candidate_dir)
+            else:
+                bundle = load_verified_v3_predictor(candidate_dir)
             cfg = bundle["config"]
             model = bundle["model"]
+
+            # Optional manifest-level SHA-256 verification for config / pipeline / similarity
+            if manifest.get("config_sha256") and cfg.config_sha256 != manifest["config_sha256"]:
+                self.startup_error = "Manifest config_sha256 does not match verified rejection configuration."
+                return
+            if manifest.get("pipeline_sha256") and cfg.pipeline_sha256 != manifest["pipeline_sha256"]:
+                self.startup_error = "Manifest pipeline_sha256 does not match verified configuration."
+                return
+            if (
+                manifest.get("similarity_reference_sha256")
+                and cfg.similarity_reference_sha256 != manifest["similarity_reference_sha256"]
+            ):
+                self.startup_error = "Manifest similarity_reference_sha256 does not match verified configuration."
+                return
 
             if cfg.model_version != active_ver:
                 self.startup_error = "Rejection configuration version does not match active manifest."
@@ -98,13 +124,21 @@ class ModelService:
             if set(classes) != set(DOCUMENT_CLASSES):
                 self.startup_error = "Loaded classifier classes do not match canonical document classes."
                 return
-            if not hasattr(model, "predict_proba") or "tfidf" not in getattr(model, "named_steps", {}):
+            base_model = getattr(model, "base_pipeline", model)
+            if not hasattr(model, "predict_proba") or "tfidf" not in getattr(base_model, "named_steps", {}):
                 self.startup_error = "Loaded pipeline is missing required TF-IDF or predict_proba interface."
                 return
 
-            rel_path = candidate_dir / "reliability_results.json"
-            if rel_path.is_file():
-                self.reliability_meta = json.loads(rel_path.read_text(encoding="utf-8"))
+            for meta_name in ("reliability_results.json", "v3_development_results.json", "candidate_manifest.json"):
+                meta_path = candidate_dir / meta_name
+                if meta_path.is_file():
+                    self.reliability_meta[meta_name] = json.loads(meta_path.read_text(encoding="utf-8"))
+
+            final_eval_path = models_dir / "final_evaluation" / "fresh_evaluation_results.json"
+            if final_eval_path.is_file():
+                self.reliability_meta["final_fresh_eval"] = json.loads(
+                    final_eval_path.read_text(encoding="utf-8")
+                )
 
             self.predictor_bundle = bundle
             self.model_loaded = True
@@ -145,36 +179,67 @@ class ModelService:
         if not self.model_loaded or not self.integrity_verified or self.predictor_bundle is None:
             raise RuntimeError(self.startup_error or "Model artifacts are not loaded or verified.")
         cfg = self.predictor_bundle["config"]
-        fresh_check = self.reliability_meta.get("fresh_independent_evaluation_check", {})
-        fresh_avail = bool(fresh_check.get("fresh_independent_evaluation_available", False))
+        active_ver = str(cfg.model_version)
 
-        return {
-            "active_model_version": cfg.model_version,
-            "algorithm": "Logistic Regression (L2, C=1.0, balanced class weights)",
-            "supported_document_classes": list(cfg.canonical_classes),
-            "unknown_outcome_label": UNKNOWN_CLASS,
-            "feature_extraction_method": "Word-level TF-IDF (1,2-grams, max_features=20000, sublinear_tf=True)",
-            "calibration_method": cfg.selected_probability_method,
-            "rejection_strategy": cfg.strategy_name,
-            "rejection_thresholds": {
+        if active_ver == "v3":
+            fresh_avail = "final_fresh_eval" in self.reliability_meta
+            thresholds: dict[str, float | bool] = {
+                "max_prob_threshold": cfg.max_prob_threshold,
+                "margin_threshold": cfg.margin_threshold,
+                "margin_rejection_enabled": cfg.margin_rejection_enabled,
+                "soft_prob_threshold": cfg.soft_prob_threshold,
+                "soft_margin_threshold": cfg.soft_margin_threshold,
+                "min_max_train_similarity": cfg.min_max_train_similarity,
+                "min_centroid_similarity": cfg.min_centroid_similarity,
+                "min_vocab_coverage": cfg.min_vocab_coverage,
+                "soft_vocab_coverage_threshold": cfg.soft_vocab_coverage_threshold,
+                "review_confidence_threshold": cfg.review_confidence_threshold,
+            }
+            algorithm = f"LinearSVC ({cfg.selected_candidate}, C=0.5, balanced class weights)"
+            feature_method = "Word TF-IDF (1,2-grams, 25k) + Char_WB TF-IDF (3,5-grams, 25k) + 21 structural scalars"
+            limitations = [
+                "Version 3 is an experimental candidate with improved fresh unseen-source open-set accuracy (90.84%) and Unknown rejection (79.66%).",
+                "Failed Gate #8 on historical synthetic test_synthetic (50.00% vs V2 86.02%) due to domain shift on unseen degraded drew-ipp invoices.",
+                "Moderate false acceptance persists on visually/textually tabular Unknown documents (20.34% fresh Unknown FA; 22.86% on bank statements).",
+                "Estimated model confidence does not guarantee correctness or document authenticity.",
+                "Public redistribution of model and similarity artifacts requires separate dataset license and privacy review.",
+            ]
+        else:
+            rel_meta = self.reliability_meta.get("reliability_results.json", {})
+            fresh_check = rel_meta.get("fresh_independent_evaluation_check", {})
+            fresh_avail = bool(fresh_check.get("fresh_independent_evaluation_available", False))
+            thresholds = {
                 "max_prob_threshold": cfg.max_prob_threshold,
                 "margin_threshold": cfg.margin_threshold,
                 "margin_rejection_enabled": cfg.margin_rejection_enabled,
                 "soft_prob_threshold": cfg.soft_prob_threshold,
                 "min_max_train_similarity": cfg.min_max_train_similarity,
                 "review_confidence_threshold": cfg.review_confidence_threshold,
-            },
-            "supported_file_formats": ["pdf", "png", "jpg", "jpeg", "tiff"],
-            "fresh_independent_evaluation_available": fresh_avail,
-            "model_limitations": [
-                "Genuine Invoice training and evaluation coverage is unavailable (Invoice relies on synthetic data).",
-                "Resume training remains synthetic/placeholder-based; only 7 genuine resumes were evaluated.",
-                "Mean source-held-out accuracy is 61.15% across 3 cross-source splits.",
-                "Unknown development rejection is 70.59% (historical test rejection 58.82%, false acceptance 41.18%).",
-                "Version 2 lacks fresh independent evaluation on untouched held-out documents.",
+            }
+            algorithm = "Logistic Regression (L2, C=1.0, balanced class weights)"
+            feature_method = "Word-level TF-IDF (1,2-grams, max_features=20000, sublinear_tf=True)"
+            limitations = [
+                "Genuine Invoice training and evaluation coverage is unavailable in V2 (Invoice relies on synthetic data).",
+                "Resume training in V2 remains synthetic/placeholder-based; only 7 genuine resumes were evaluated historically.",
+                "Mean source-held-out accuracy is 61.15% across V2 cross-source splits; Stage 1.7.4 fresh evaluation measured 51.15% open-set accuracy on unseen V3 sources.",
+                "Unknown rejection is 58.82% on historical test (41.18% false acceptance) and 42.37% on fresh unseen Unknown sources.",
+                "Version 2 failed fresh real-world domain shift tests relative to Version 3 but was retained as default after V3 regressed on degraded historical synthetic invoices.",
                 "Estimated model confidence does not guarantee correctness or document authenticity.",
                 "Public redistribution of model and similarity artifacts requires separate dataset license and privacy review.",
-            ],
+            ]
+
+        return {
+            "active_model_version": active_ver,
+            "algorithm": algorithm,
+            "supported_document_classes": list(cfg.canonical_classes),
+            "unknown_outcome_label": UNKNOWN_CLASS,
+            "feature_extraction_method": feature_method,
+            "calibration_method": cfg.selected_probability_method,
+            "rejection_strategy": cfg.strategy_name,
+            "rejection_thresholds": thresholds,
+            "supported_file_formats": ["pdf", "png", "jpg", "jpeg", "tiff"],
+            "fresh_independent_evaluation_available": fresh_avail,
+            "model_limitations": limitations,
             "public_deployment_notice": (
                 "Local development classifier only; authentication, HTTPS, rate limiting, and legal review "
                 "are required before any public exposure."

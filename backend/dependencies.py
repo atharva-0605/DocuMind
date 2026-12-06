@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from typing import Any
 
 from fastapi import Request
 
@@ -34,6 +35,15 @@ def get_ocr_semaphore(request: Request) -> asyncio.Semaphore:
         sem = asyncio.Semaphore(get_app_settings(request).max_concurrent_ocr)
         request.app.state.ocr_semaphore = sem
     return sem
+
+
+def get_active_workers(request: Request) -> set[asyncio.Task[Any]]:
+    """Return registry of active/draining background worker cleanup tasks stored on app.state."""
+    workers: set[asyncio.Task[Any]] | None = getattr(request.app.state, "active_workers", None)
+    if workers is None:  # pragma: no cover - defensive fallback
+        workers = set()
+        request.app.state.active_workers = workers
+    return workers
 
 
 def get_request_id(request: Request) -> str:

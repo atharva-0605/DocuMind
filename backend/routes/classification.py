@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
-from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.exceptions import RequestValidationError
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
 
 from backend.config import Settings
 from backend.dependencies import (
+    get_active_workers,
     get_app_settings,
     get_model_service,
     get_ocr_semaphore,
@@ -25,6 +31,7 @@ from backend.services.classification_service import (
     classify_uploaded_document,
 )
 from backend.services.model_service import ModelService
+from backend.utils.exceptions import InvalidDocumentError, PayloadTooLargeError
 
 router = APIRouter(prefix="/classify", tags=["Document Classification"])
 
@@ -39,6 +46,35 @@ _CLASSIFY_ERROR_RESPONSES = {
 }
 
 
+async def _parse_bounded_multipart(
+    request: Request,
+    *,
+    max_files: int,
+    max_fields: int,
+    max_part_size: int,
+) -> list[tuple[str, UploadFile | str]]:
+    """Parse multipart/form-data cleanly with tight part/field/part-size bounds."""
+    ctype = request.headers.get("content-type", "")
+    if "multipart/form-data" not in ctype.lower():
+        raise InvalidDocumentError(
+            "INVALID_CONTENT_TYPE",
+            "Request Content-Type must be multipart/form-data.",
+        )
+    try:
+        form = await request.form(
+            max_files=max_files,
+            max_fields=max_fields,
+            max_part_size=max_part_size,
+        )
+    except (MultiPartException, StarletteHTTPException) as exc:
+        msg = str(getattr(exc, "detail", exc))
+        low = msg.lower()
+        if "exceeded" in low or "too many" in low or "maximum" in low:
+            raise PayloadTooLargeError("MULTIPART_LIMIT_EXCEEDED", msg) from exc
+        raise InvalidDocumentError("INVALID_MULTIPART_PAYLOAD", msg) from exc
+    return list(form.multi_items())
+
+
 @router.post(
     "",
     response_model=ClassificationResponse,
@@ -47,22 +83,66 @@ _CLASSIFY_ERROR_RESPONSES = {
     description=(
         "Accepts PDF, PNG, JPG, JPEG, or TIFF uploads via multipart/form-data. "
         "Extracts text (PyMuPDF + Tesseract OCR), applies training-consistent normalization and PII masking, "
-        "and returns a Version 2 baseline classification or Unknown rejection outcome."
+        "and returns an active baseline (Version 2 or verified Version 3) classification or Unknown rejection outcome."
     ),
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                        "required": ["file"],
+                    }
+                }
+            },
+        }
+    },
 )
 async def classify_single(
-    file: UploadFile = File(..., description="Document upload (PDF, PNG, JPG, JPEG, or TIFF)."),
+    request: Request,
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     model_service: ModelService = Depends(get_model_service),
     ocr_semaphore: asyncio.Semaphore = Depends(get_ocr_semaphore),
+    active_workers: set[asyncio.Task[Any]] = Depends(get_active_workers),
 ) -> ClassificationResponse:
+    items = await _parse_bounded_multipart(
+        request,
+        max_files=2,
+        max_fields=8,
+        max_part_size=262_144,
+    )
+    target: UploadFile | None = None
+    extras: list[UploadFile] = []
+    for k, v in items:
+        if isinstance(v, UploadFile):
+            if k == "file" and target is None:
+                target = v
+            else:
+                extras.append(v)
+    for ex in extras:
+        await ex.close()
+
+    if target is None:
+        raise RequestValidationError(
+            [{"loc": ("body", "file"), "msg": "Field required", "type": "missing"}]
+        )
+    if extras:
+        await target.close()
+        raise PayloadTooLargeError(
+            "MULTIPART_LIMIT_EXCEEDED",
+            "Single-document endpoint accepts at most one uploaded file.",
+        )
+
     return await classify_uploaded_document(
-        upload=file,
+        upload=target,
         request_id=request_id,
         model_service=model_service,
         settings=settings,
         ocr_semaphore=ocr_semaphore,
+        active_workers=active_workers,
     )
 
 
@@ -75,20 +155,63 @@ async def classify_single(
         "Accepts up to 5 PDF/PNG/JPG/JPEG/TIFF files (max 30 MiB total). "
         "Processes items sequentially with bounded OCR concurrency so one invalid item does not fail valid siblings."
     ),
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "files": {
+                                "type": "array",
+                                "items": {"type": "string", "format": "binary"},
+                            }
+                        },
+                        "required": ["files"],
+                    }
+                }
+            },
+        }
+    },
 )
 async def classify_batch(
-    files: list[UploadFile] = File(..., description="List of documents to classify (max 5 files, 30 MiB total)."),
+    request: Request,
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     model_service: ModelService = Depends(get_model_service),
     ocr_semaphore: asyncio.Semaphore = Depends(get_ocr_semaphore),
+    active_workers: set[asyncio.Task[Any]] = Depends(get_active_workers),
 ) -> BatchClassificationResponse:
+    items = await _parse_bounded_multipart(
+        request,
+        max_files=max(settings.max_batch_files + 5, 10),
+        max_fields=max(settings.max_batch_files + 10, 20),
+        max_part_size=262_144,
+    )
+    uploads: list[UploadFile] = []
+    unexpected: list[UploadFile] = []
+    for k, v in items:
+        if isinstance(v, UploadFile):
+            if k == "files":
+                uploads.append(v)
+            else:
+                unexpected.append(v)
+    for ex in unexpected:
+        await ex.close()
+
+    if not uploads:
+        raise RequestValidationError(
+            [{"loc": ("body", "files"), "msg": "Field required", "type": "missing"}]
+        )
+
     return await classify_uploaded_batch(
-        uploads=files,
+        uploads=uploads,
         request_id=request_id,
         model_service=model_service,
         settings=settings,
         ocr_semaphore=ocr_semaphore,
+        active_workers=active_workers,
     )
 
 
@@ -99,7 +222,7 @@ async def classify_batch(
     summary="Classify raw submitted document text",
     description=(
         "Accepts raw document text via JSON, applies identical NFKC normalization and PII masking used "
-        "during training, and classifies using the verified Version 2 predictor."
+        "during training, and classifies using the verified active predictor."
     ),
 )
 def classify_text(

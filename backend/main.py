@@ -7,12 +7,15 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.config import Settings, get_settings
 from backend.routes import classification, health, model
@@ -21,6 +24,129 @@ from backend.services.model_service import ModelService
 from backend.utils.exceptions import APIError
 
 _logger = logging.getLogger("docusafe.api")
+
+
+class _RequestBodyTooLargeError(Exception):
+    """Internal signal raised mid-stream before multipart parsing when body exceeds hard byte cap."""
+
+    def __init__(self, limit_bytes: int, seen_bytes: int) -> None:
+        self.limit_bytes = limit_bytes
+        self.seen_bytes = seen_bytes
+        super().__init__(f"Request body {seen_bytes} bytes exceeded hard limit {limit_bytes} bytes.")
+
+
+class RequestContextAndBodyLimitMiddleware:
+    """Pure ASGI middleware attaching X-Request-ID and enforcing pre-parser request-body byte caps."""
+
+    def __init__(self, app: ASGIApp, *, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+        prefix = settings.api_prefix.rstrip("/")
+        self._route_limits: dict[str, int] = {
+            f"{prefix}/classify": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
+            f"{prefix}/classify/batch": (
+                settings.max_batch_size_bytes + settings.max_batch_multipart_overhead_bytes
+            ),
+            f"{prefix}/classify/text": settings.max_text_request_bytes,
+        }
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        rid = str(uuid.uuid4())
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = rid
+        t0 = time.perf_counter()
+
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        body_limit = self._route_limits.get(path) if method == "POST" else None
+
+        if body_limit is not None:
+            for k, v in scope.get("headers", []):
+                if k.lower() == b"content-length":
+                    try:
+                        clen = int(v.decode("ascii").strip())
+                    except Exception:
+                        clen = -1
+                    if clen < 0:
+                        resp = JSONResponse(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            content=ErrorResponse(
+                                request_id=rid,
+                                error_code="INVALID_CONTENT_LENGTH",
+                                message="Invalid Content-Length header.",
+                            ).model_dump(),
+                            headers={"X-Request-ID": rid},
+                        )
+                        await resp(scope, receive, send)
+                        return
+                    if clen > body_limit:
+                        resp = JSONResponse(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            content=ErrorResponse(
+                                request_id=rid,
+                                error_code="REQUEST_BODY_TOO_LARGE",
+                                message=f"Request body ({clen:,} bytes) exceeds pre-parser limit ({body_limit:,} bytes).",
+                            ).model_dump(),
+                            headers={"X-Request-ID": rid},
+                        )
+                        await resp(scope, receive, send)
+                        return
+
+        seen_bytes = 0
+
+        async def limited_receive() -> Message:
+            nonlocal seen_bytes
+            message = await receive()
+            if body_limit is not None and message.get("type") == "http.request":
+                seen_bytes += len(message.get("body", b""))
+                if seen_bytes > body_limit:
+                    raise _RequestBodyTooLargeError(body_limit, seen_bytes)
+            return message
+
+        response_started = False
+        status_code = 500
+
+        async def send_with_context(message: Message) -> None:
+            nonlocal response_started, status_code
+            if message["type"] == "http.response.start":
+                response_started = True
+                status_code = int(message.get("status", 200))
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = rid
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, send_with_context)
+        except _RequestBodyTooLargeError as exc:
+            if not response_started:
+                resp = JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content=ErrorResponse(
+                        request_id=rid,
+                        error_code="REQUEST_BODY_TOO_LARGE",
+                        message=f"Streaming request body ({exc.seen_bytes:,} bytes) exceeded hard limit ({exc.limit_bytes:,} bytes).",
+                    ).model_dump(),
+                    headers={"X-Request-ID": rid},
+                )
+                await resp(scope, receive, send)
+                status_code = status.HTTP_413_CONTENT_TOO_LARGE
+            else:  # pragma: no cover - defensive if headers already sent
+                raise
+        finally:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            _logger.info(
+                "HTTP %s %s status=%d request_id=%s elapsed_ms=%.2f",
+                method,
+                path,
+                status_code,
+                rid,
+                elapsed_ms,
+            )
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
@@ -32,6 +158,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         t0 = time.perf_counter()
         application.state.settings = settings
         application.state.ocr_semaphore = asyncio.Semaphore(settings.max_concurrent_ocr)
+        workers: set[asyncio.Task[Any]] = set()
+        application.state.active_workers = workers
 
         svc = ModelService(settings)
         svc.load_active_model()
@@ -48,7 +176,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             svc.model_load_time_ms or 0.0,
             startup_ms,
         )
-        yield
+        try:
+            yield
+        finally:
+            pending = list(workers)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     application = FastAPI(
         title=settings.app_name,
@@ -64,6 +197,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    # Add pure ASGI body-limit + request-ID wrapper inside CORSMiddleware so 413 responses get CORS headers too.
+    application.add_middleware(RequestContextAndBodyLimitMiddleware, settings=settings)
+
     # Disallow wildcard CORS with credentials; allow explicit local origins only.
     safe_origins = [o for o in settings.cors_allowed_origins if o != "*"]
     application.add_middleware(
@@ -73,24 +209,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["*"],
     )
-
-    @application.middleware("http")
-    async def attach_request_context(request: Request, call_next):
-        rid = str(uuid.uuid4())
-        request.state.request_id = rid
-        t0 = time.perf_counter()
-        response = await call_next(request)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        response.headers["X-Request-ID"] = rid
-        _logger.info(
-            "HTTP %s %s status=%d request_id=%s elapsed_ms=%.2f",
-            request.method,
-            request.url.path,
-            response.status_code,
-            rid,
-            elapsed_ms,
-        )
-        return response
 
     def _error_json(status_code: int, request_id: str, error_code: str, message: str) -> JSONResponse:
         body = ErrorResponse(request_id=request_id, error_code=error_code, message=message)
@@ -111,8 +229,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "Request payload or multipart parameters failed schema validation.",
         )
 
-    @application.exception_handler(HTTPException)
-    async def handle_http_exception(request: Request, exc: HTTPException) -> JSONResponse:
+    @application.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         rid = getattr(request.state, "request_id", str(uuid.uuid4()))
         return _error_json(exc.status_code, rid, "HTTP_ERROR", str(exc.detail))
 

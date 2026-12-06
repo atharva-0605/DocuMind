@@ -260,13 +260,71 @@ def load_verified_v3_predictor(artifact_dir: Path = MODELS_DIR / "v3") -> dict[s
         raise ValueError(f"V3 similarity index SHA-256 mismatch for {sim_path}")
 
     model = joblib.load(pipe_path)
-    sim_index = joblib.load(sim_path)
+    sim_index: V3TextSimilarityIndex = joblib.load(sim_path)
+
+    # Precompute load-time transposed CSR submatrices per class and dense normalized centroids_T
+    # purely in memory so SHA-256-verified saved artifacts remain untouched.
+    class_train_T = {
+        cls: csr_matrix(sim_index.train_matrix[rows].T).tocsr()
+        for cls, rows in sim_index.class_row_indices.items()
+        if len(rows) > 0
+    }
+    centroids_T = np.ascontiguousarray(sim_index.centroids.T, dtype=np.float64)
+
     return {
         "config": cfg,
         "model": model,
         "similarity_index": sim_index,
         "artifact_dir": artifact_dir,
+        "_class_train_T": class_train_T,
+        "_centroids_T": centroids_T,
     }
+
+
+def _predict_probs_from_features(model: Any, feat_mat: csr_matrix) -> np.ndarray:
+    """Compute exact calibrated probabilities directly from a pre-transformed sparse feature matrix."""
+    if hasattr(model, "calibrators") and hasattr(model, "base_pipeline"):
+        clf = model.base_pipeline.named_steps["clf"]
+        scores = np.asarray(clf.decision_function(feat_mat), dtype=np.float64)
+        if scores.ndim == 1:
+            scores = np.column_stack([-scores, scores])
+        probs = np.empty_like(scores, dtype=np.float64)
+        for idx, cal in enumerate(model.calibrators):
+            probs[:, idx] = cal.predict_proba(scores[:, [idx]])[:, 1]
+        row_sums = probs.sum(axis=1, keepdims=True)
+        uniform = np.full((1, len(model.classes_)), 1.0 / len(model.classes_), dtype=np.float64)
+        return np.where(row_sums > 0.0, probs / np.where(row_sums > 0.0, row_sums, 1.0), uniform)
+
+    if hasattr(model, "temperature") and hasattr(model, "base_pipeline"):
+        from ml.calibrate import _stable_softmax
+
+        clf = model.base_pipeline.named_steps["clf"]
+        scores = np.asarray(clf.decision_function(feat_mat), dtype=np.float64)
+        if scores.ndim == 1:
+            scores = np.column_stack([-scores, scores])
+        return _stable_softmax(scores / float(model.temperature))
+
+    clf = getattr(model, "named_steps", {}).get("clf")
+    if clf is not None:
+        return np.asarray(clf.predict_proba(feat_mat), dtype=np.float64)
+    raise ValueError("Unsupported V3 model wrapper for precomputed feature inference.")
+
+
+def _text_feature_slice_for_similarity(
+    model: Any,
+    feat_mat: csr_matrix,
+    vtexts: list[str],
+    text_subtransformers: tuple[str, ...],
+) -> csr_matrix:
+    """Reuse already-transformed sparse TF-IDF columns when the FeatureUnion consists purely of text blocks."""
+    base = _unwrap_base_pipeline(model)
+    feat = base.named_steps["tfidf"]
+    if not hasattr(feat, "transformer_list"):
+        return csr_matrix(normalize(feat_mat, norm="l2", copy=True))
+    union_names = tuple(name for name, _ in feat.transformer_list)
+    if union_names == text_subtransformers:
+        return csr_matrix(normalize(feat_mat, norm="l2", copy=True))
+    return extract_normalized_text_matrix(model, vtexts, text_subtransformers=text_subtransformers)
 
 
 def apply_v3_rejection_decision(
@@ -343,16 +401,39 @@ def predict_v3_batch(
 
     if valid_idx:
         vtexts = [texts[i] for i in valid_idx]
-        text_feats = extract_normalized_text_matrix(model, vtexts, text_subtransformers=sim_index.text_transformer_names)
-        valid_probs = np.asarray(model.predict_proba(vtexts), dtype=np.float64)
+        feat_step = base.named_steps["tfidf"]
+        feat_mat = csr_matrix(feat_step.transform(vtexts))
+        text_feats = _text_feature_slice_for_similarity(
+            model, feat_mat, vtexts, sim_index.text_transformer_names
+        )
+        valid_probs = _predict_probs_from_features(model, feat_mat)
         valid_preds = [classes[int(np.argmax(valid_probs[k]))] for k in range(len(vtexts))]
-        cent_s, pmax_s, _ = compute_v3_familiarity_scores(model, vtexts, valid_preds, sim_index)
+
+        centroids_T = predictor_bundle.get("_centroids_T")
+        if centroids_T is None:
+            centroids_T = sim_index.centroids.T
+        class_train_T = predictor_bundle.get("_class_train_T")
+        if class_train_T is None:
+            class_train_T = {
+                cls: csr_matrix(sim_index.train_matrix[rows].T).tocsr()
+                for cls, rows in sim_index.class_row_indices.items()
+                if len(rows) > 0
+            }
+
+        cent_sims_all = np.asarray(text_feats @ centroids_T, dtype=np.float64)
+        cls_to_idx = {c: idx for idx, c in enumerate(sim_index.classes)}
 
         for k, orig_i in enumerate(valid_idx):
             nnz_map[orig_i] = int(text_feats[k].nnz)
             probs_map[orig_i] = valid_probs[k]
-            cent_map[orig_i] = float(cent_s[k])
-            pmax_map[orig_i] = float(pmax_s[k])
+            pred_cls = valid_preds[k]
+            cent_map[orig_i] = float(cent_sims_all[k, cls_to_idx[pred_cls]])
+            cls_T = class_train_T.get(pred_cls)
+            if cls_T is not None:
+                dots = np.asarray((text_feats[k] @ cls_T).toarray(), dtype=np.float64)
+                pmax_map[orig_i] = float(np.max(dots))
+            else:
+                pmax_map[orig_i] = 0.0
             vcov_map[orig_i] = compute_v3_vocab_coverage(vtexts[k], sim_index.word_vocabulary)
 
     min_nnz = int(cfg.text_quality_requirements.get("tfidf_min_nonzero_features", 1))

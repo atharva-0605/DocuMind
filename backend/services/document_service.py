@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import math
 import os
+import subprocess
 import tempfile
+import threading
 import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 import pytesseract
@@ -33,6 +37,81 @@ from ml.preprocess import (
 )
 
 _CHUNK_SIZE = 64 * 1024  # 64 KiB streaming read chunks
+_DEFAULT_RUN_TESSERACT = _run_tesseract
+
+
+def _kill_and_reap_process(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate/kill an OCR subprocess and reap its exit status cleanly."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=0.3)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def _run_tesseract_cancellable(
+    img: Image.Image,
+    *,
+    timeout_sec: float,
+    cancel_event: threading.Event | None,
+    settings: Settings,
+) -> str:
+    """Execute OCR, supporting monkeypatched tests and cancellable Tesseract subprocesses."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ProcessingTimeoutError("OCR execution was cancelled due to request timeout.")
+
+    # Preserve test monkeypatch compatibility cleanly when _run_tesseract is patched.
+    if _run_tesseract is not _DEFAULT_RUN_TESSERACT:
+        return _run_tesseract(img, timeout_sec=max(1, int(math.ceil(timeout_sec))))
+
+    tesseract_exe = settings.tesseract_cmd or pytesseract.pytesseract.tesseract_cmd or "tesseract"
+    tmp_fd, tmp_png_raw = tempfile.mkstemp(prefix="docusafe_ocr_frame_", suffix=".png")
+    os.close(tmp_fd)
+    tmp_png = Path(tmp_png_raw)
+    proc: subprocess.Popen[bytes] | None = None
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+
+    try:
+        img.save(tmp_png, format="PNG")
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        proc = subprocess.Popen(
+            [str(tesseract_exe), str(tmp_png), "stdout", "-l", "eng", "--psm", "3"],
+            **popen_kwargs,
+        )
+
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                _kill_and_reap_process(proc)
+                raise ProcessingTimeoutError("OCR subprocess cancelled after request timeout.")
+            if time.monotonic() >= deadline:
+                _kill_and_reap_process(proc)
+                raise ProcessingTimeoutError("OCR subprocess exceeded configured processing timeout.")
+            time.sleep(0.05)
+
+        stdout_bytes, stderr_bytes = proc.communicate()
+        if proc.returncode != 0:
+            err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise pytesseract.TesseractError(proc.returncode or 1, err_msg or "Tesseract exited non-zero.")
+        return stdout_bytes.decode("utf-8", errors="replace").strip()
+    finally:
+        if proc is not None and proc.poll() is None:
+            _kill_and_reap_process(proc)
+        tmp_png.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -51,17 +130,20 @@ def _extract_from_temp_file_sync(
     fmt: str,
     safe_filename: str,
     settings: Settings,
+    cancel_event: threading.Event | None = None,
 ) -> ExtractedDocument:
     """Extract and clean text synchronously using ml.preprocess normalization & OCR primitives."""
     start_ts = time.monotonic()
     Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
 
-    def _remaining_timeout() -> int:
+    def _remaining_timeout() -> float:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProcessingTimeoutError("Document processing cancelled due to timeout.")
         elapsed = time.monotonic() - start_ts
-        rem = settings.max_processing_seconds - elapsed
+        rem = float(settings.max_processing_seconds) - elapsed
         if rem <= 0.0:
             raise ProcessingTimeoutError("Document processing exceeded configured time limit.")
-        return max(1, int(rem))
+        return rem
 
     page_texts: list[str] = []
     extraction_method = "none"
@@ -104,7 +186,12 @@ def _extract_from_temp_file_sync(
                     else:
                         pix = page.get_pixmap(dpi=PDF_DPI, colorspace=pymupdf.csGRAY)
                         img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-                        ocr_text = _run_tesseract(img, timeout_sec=rem)
+                        ocr_text = _run_tesseract_cancellable(
+                            img,
+                            timeout_sec=rem,
+                            cancel_event=cancel_event,
+                            settings=settings,
+                        )
                         page_texts.append(ocr_text)
                         ocr_pages += 1
 
@@ -130,10 +217,17 @@ def _extract_from_temp_file_sync(
                             )
                         rem = _remaining_timeout()
                         prepared = _prepare_image_for_ocr(raw_img)
-                        page_texts.append(_run_tesseract(prepared, timeout_sec=rem))
+                        page_texts.append(
+                            _run_tesseract_cancellable(
+                                prepared,
+                                timeout_sec=rem,
+                                cancel_event=cancel_event,
+                                settings=settings,
+                            )
+                        )
                         page_count = 1
                         extraction_method = "ocr_image"
-            except InvalidDocumentError:
+            except (InvalidDocumentError, ProcessingTimeoutError):
                 raise
             except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
                 raise InvalidDocumentError(
@@ -178,10 +272,17 @@ def _extract_from_temp_file_sync(
                             )
                         rem = _remaining_timeout()
                         prepared = _prepare_image_for_ocr(frame)
-                        page_texts.append(_run_tesseract(prepared, timeout_sec=rem))
+                        page_texts.append(
+                            _run_tesseract_cancellable(
+                                prepared,
+                                timeout_sec=rem,
+                                cancel_event=cancel_event,
+                                settings=settings,
+                            )
+                        )
                     page_count = frame_idx
                     extraction_method = "ocr_tiff"
-            except InvalidDocumentError:
+            except (InvalidDocumentError, ProcessingTimeoutError):
                 raise
             except Image.DecompressionBombError as exc:
                 raise InvalidDocumentError(
@@ -203,6 +304,8 @@ def _extract_from_temp_file_sync(
         else:  # pragma: no cover - guarded by signature validator
             raise InvalidDocumentError("UNSUPPORTED_FILE_TYPE", f"Unsupported format: {fmt}")
 
+    except ProcessingTimeoutError:
+        raise
     except (pytesseract.TesseractError, RuntimeError) as exc:
         if "timeout" in str(exc).lower():
             raise ProcessingTimeoutError("OCR timed out during PDF page extraction.") from exc
@@ -231,12 +334,47 @@ def _extract_from_temp_file_sync(
     )
 
 
+def _unlink_temp_with_retry(temp_path: Path | None) -> None:
+    """Safely remove temporary file with bounded GC retry for Windows file handle release."""
+    if temp_path is None:
+        return
+    for attempt in range(3):
+        try:
+            temp_path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            gc.collect()
+            if attempt == 2:
+                return
+
+
+async def _await_worker_then_cleanup(
+    worker_task: asyncio.Task[ExtractedDocument],
+    ocr_semaphore: asyncio.Semaphore,
+    temp_path: Path | None,
+    active_workers: set[asyncio.Task[Any]] | None,
+) -> None:
+    """Ensure semaphore release and temp cleanup never happen before worker thread actually exits."""
+    current = asyncio.current_task()
+    try:
+        try:
+            await asyncio.shield(worker_task)
+        except BaseException:
+            pass
+        _unlink_temp_with_retry(temp_path)
+    finally:
+        ocr_semaphore.release()
+        if active_workers is not None and current is not None:
+            active_workers.discard(current)
+
+
 async def stream_and_extract_upload(
     upload: UploadFile,
     settings: Settings,
     ocr_semaphore: asyncio.Semaphore,
     *,
     remaining_batch_bytes: int | None = None,
+    active_workers: set[asyncio.Task[Any]] | None = None,
 ) -> tuple[ExtractedDocument, int]:
     """Stream upload enforcing size/signature limits, extract text under bounded concurrency, and delete temp file.
 
@@ -245,6 +383,7 @@ async def stream_and_extract_upload(
     safe_name = sanitize_filename(upload.filename)
     tmp_path: Path | None = None
     bytes_read = 0
+    cleanup_handed_off = False
 
     try:
         first_chunk = await upload.read(_CHUNK_SIZE)
@@ -291,30 +430,60 @@ async def stream_and_extract_upload(
         except TimeoutError as exc:
             raise CapacityExceededError() from exc
 
+        cancel_event = threading.Event()
+        worker_task = asyncio.create_task(
+            asyncio.to_thread(
+                _extract_from_temp_file_sync,
+                tmp_path,
+                detected_fmt,
+                safe_name,
+                settings,
+                cancel_event,
+            )
+        )
+        sem_released = False
         try:
             extracted = await asyncio.wait_for(
-                asyncio.to_thread(
-                    _extract_from_temp_file_sync,
-                    tmp_path,
-                    detected_fmt,
-                    safe_name,
-                    settings,
-                ),
-                timeout=float(settings.max_processing_seconds) + 2.0,
+                asyncio.shield(worker_task),
+                timeout=float(settings.max_processing_seconds) + 0.5,
             )
             return extracted, bytes_read
         except TimeoutError as exc:
-            raise ProcessingTimeoutError("Document extraction timed out.") from exc
-        finally:
-            ocr_semaphore.release()
-    finally:
-        if tmp_path is not None:
-            for attempt in range(3):
+            cancel_event.set()
+            if not worker_task.done():
                 try:
-                    tmp_path.unlink(missing_ok=True)
-                    break
-                except PermissionError:
-                    gc.collect()
-                    if attempt == 2:
-                        break
+                    await asyncio.wait_for(asyncio.shield(worker_task), timeout=0.5)
+                except BaseException:
+                    pass
+            if not worker_task.done():
+                cleanup_handed_off = True
+                sem_released = True
+                reaper = asyncio.create_task(
+                    _await_worker_then_cleanup(worker_task, ocr_semaphore, tmp_path, active_workers)
+                )
+                if active_workers is not None:
+                    active_workers.add(reaper)
+            raise ProcessingTimeoutError("Document extraction timed out.") from exc
+        except asyncio.CancelledError:
+            cancel_event.set()
+            if not worker_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker_task), timeout=0.5)
+                except BaseException:
+                    pass
+            if not worker_task.done():
+                cleanup_handed_off = True
+                sem_released = True
+                reaper = asyncio.create_task(
+                    _await_worker_then_cleanup(worker_task, ocr_semaphore, tmp_path, active_workers)
+                )
+                if active_workers is not None:
+                    active_workers.add(reaper)
+            raise
+        finally:
+            if not sem_released:
+                ocr_semaphore.release()
+    finally:
+        if not cleanup_handed_off:
+            _unlink_temp_with_retry(tmp_path)
         await upload.close()

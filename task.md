@@ -1,6 +1,6 @@
 # DocuSafe AI — Development Roadmap
 
-> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Stage 1 completed through Phase 1.6; Phase 1.7.1 failure analysis and targeted dataset research completed with `PARTIAL GO` expansion plan, ready for Phase 1.7.2).
+> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; **Stage 1 COMPLETED with `PARTIAL GO`** across Phases 1.1–1.7.4: Version 2 retained as default active model, Version 3 preserved as verified experimental candidate, and hardened local FastAPI backend + 55-test suite verified).
 
 ## Stage 1 — Machine Learning
 
@@ -14,7 +14,7 @@
 - [x] Phase 1.7.1: Failure analysis and targeted dataset research.
 - [x] Phase 1.7.2: Dataset expansion and preprocessing.
 - [x] Phase 1.7.3: Version 3 model development.
-- [ ] Phase 1.7.4: Fresh evaluation, API integration and backend hardening.
+- [x] Phase 1.7.4: Fresh evaluation, API integration and backend hardening.
 
 ## Stage 2 — Deep Learning
 

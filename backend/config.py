@@ -45,10 +45,13 @@ class Settings(BaseSettings):
     max_file_size_bytes: int = Field(default=10 * 1024 * 1024, gt=0)  # 10 MiB
     max_batch_files: int = Field(default=5, ge=1, le=20)
     max_batch_size_bytes: int = Field(default=30 * 1024 * 1024, gt=0)  # 30 MiB
+    max_multipart_overhead_bytes: int = Field(default=1024 * 1024, gt=0)  # 1 MiB framing
+    max_batch_multipart_overhead_bytes: int = Field(default=2 * 1024 * 1024, gt=0)  # 2 MiB framing
+    max_text_request_bytes: int = Field(default=1024 * 1024, gt=0)  # 1 MiB JSON cap
     max_document_pages: int = Field(default=20, ge=1, le=100)
     max_image_pixels: int = Field(default=25_000_000, ge=100_000)  # 25 MP
     max_extracted_text_chars: int = Field(default=100_000, ge=100)
-    max_processing_seconds: int = Field(default=60, ge=5, le=300)
+    max_processing_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
     max_concurrent_ocr: int = Field(default=1, ge=1, le=4)
     ocr_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
 

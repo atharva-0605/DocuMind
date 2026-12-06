@@ -28,9 +28,30 @@ from backend.utils.exceptions import (
 )
 from backend.utils.file_validation import sanitize_filename
 from ml.preprocess import clean_and_mask_text
+from ml.predict_v3 import predict_v3
 from ml.rejection import predict_documents
 
 _logger = logging.getLogger("docusafe.api.classification")
+
+
+def _predict_with_active_bundle(bundle: dict[str, Any], cleaned_text: str) -> dict[str, Any]:
+    """Run verified V2 or V3 prediction and normalize keys for response assembly."""
+    cfg = bundle["config"]
+    if str(getattr(cfg, "model_version", "v2")) == "v3":
+        res = predict_v3(bundle, cleaned_text, logger=_logger)
+        return {
+            "final_label": res["predicted_label"],
+            "candidate_known_class": res["candidate_known_class"],
+            "estimated_confidence": res["calibrated_confidence"],
+            "probability_margin": res["probability_margin"],
+            "document_familiarity": res["document_familiarity"],
+            "accepted": res["accepted"],
+            "rejection_reasons": res["rejection_reasons"],
+            "manual_review_recommended": res["manual_review_recommended"],
+            "model_version": res["model_version"],
+            "probabilities": res["probabilities"],
+        }
+    return predict_documents(bundle, [cleaned_text], logger=_logger)[0]
 
 
 def _resolve_review_status(accepted: bool, manual_review: bool) -> ReviewStatusType:
@@ -105,7 +126,7 @@ def classify_raw_text(
         )
 
     cleaned = clean_and_mask_text(raw_text)
-    pred = predict_documents(bundle, [cleaned], logger=_logger)[0]
+    pred = _predict_with_active_bundle(bundle, cleaned)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     return _build_classification_response(
@@ -125,6 +146,7 @@ async def classify_uploaded_document(
     model_service: ModelService,
     settings: Settings,
     ocr_semaphore: asyncio.Semaphore,
+    active_workers: set[asyncio.Task[Any]] | None = None,
 ) -> ClassificationResponse:
     """Validate, extract/OCR, mask, and classify a single uploaded PDF/image document."""
     t0 = time.perf_counter()
@@ -135,8 +157,10 @@ async def classify_uploaded_document(
             "OCR service (Tesseract with English traineddata) is unavailable.",
         )
 
-    extracted, _ = await stream_and_extract_upload(upload, settings, ocr_semaphore)
-    pred = predict_documents(bundle, [extracted.cleaned_text], logger=_logger)[0]
+    extracted, _ = await stream_and_extract_upload(
+        upload, settings, ocr_semaphore, active_workers=active_workers
+    )
+    pred = _predict_with_active_bundle(bundle, extracted.cleaned_text)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     return _build_classification_response(
@@ -156,6 +180,7 @@ async def classify_uploaded_batch(
     model_service: ModelService,
     settings: Settings,
     ocr_semaphore: asyncio.Semaphore,
+    active_workers: set[asyncio.Task[Any]] | None = None,
 ) -> BatchClassificationResponse:
     """Sequentially validate, extract, and classify a bounded batch of uploaded documents."""
     t0 = time.perf_counter()
@@ -192,9 +217,10 @@ async def classify_uploaded_batch(
                 settings,
                 ocr_semaphore,
                 remaining_batch_bytes=remaining_bytes,
+                active_workers=active_workers,
             )
             remaining_bytes -= read_len
-            pred = predict_documents(bundle, [extracted.cleaned_text], logger=_logger)[0]
+            pred = _predict_with_active_bundle(bundle, extracted.cleaned_text)
             item_ms = (time.perf_counter() - item_t0) * 1000.0
 
             single_res = _build_classification_response(

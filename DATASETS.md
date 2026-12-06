@@ -139,6 +139,7 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
   - Fresh untouched independent test coverage (`262` docs): `test_fresh_genuine = 104` (`Receipt: 44`, `Letter: 30`, `Form: 30`), `test_fresh_synthetic = 40` (`Invoice: 40` held-out FATURA2 templates), `unknown_test_fresh = 118` (`CUAD`, `Panhapich`, `PubLayNet` — zero `DocLayNet` overlap).
   - Additional V3 exclusions (`29` new docs): `empty_text: 12`, `v3_group_cross_split: 8`, `non_english_language: 7`, `insufficient_text: 1`, `v2_exact_text_duplicate: 1`.
 - **Remaining Honest Gaps:** Genuine commercial/institutional `Invoice` documents, genuine full-document training `Resume` documents (`7` `ResumeBench` PDFs remain test-only), educational fee receipts, and hospital payment receipts remain absent publicly due to format, privacy (FERPA/HIPAA), and licensing barriers.
+- **Fresh Test Consumption Lock (Phase 1.7.4):** The `262` fresh independent test records (`fresh_eval_manifest.json`, SHA-256 `2ee47b009ff366cbe9333df540ea8c6a706d1cafeb212258b6424ee0fd2bf818`) were evaluated one time in [ml/evaluate_v3_final.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/evaluate_v3_final.py) under frozen protocol commit `95d8ca5` with zero retraining or threshold tuning; do not repurpose these splits for training or hyperparameter tuning.
 - **Re-Running V3 Scripts:**
 
   ```powershell
