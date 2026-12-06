@@ -1,5 +1,7 @@
 # DocuSafe AI — Development Roadmap
 
+> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Phase 1.4/1.5 five-class genuine evaluation remains blocked on `Invoice` and `Resume` genuine data).
+
 ## Stage 1 — Machine Learning
 
 - [x] Phase 1.1: Project initialization.

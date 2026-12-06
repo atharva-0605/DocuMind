@@ -2,6 +2,8 @@
 
 An AI-powered document intelligence and privacy protection platform built from scratch with a modular, lightweight, CPU-friendly architecture.
 
+> **Project Scope:** DocuSafe AI is exclusively a **non-commercial academic and portfolio project** intended for learning, placements, and demonstrating AI engineering skills (with no intent to monetize or sell the application). Non-commercial research datasets may be considered where their terms permit academic training and evaluation, while privacy safeguards, dataset redistribution limits, and public-deployment restrictions remain strictly enforced. Local academic demonstrations are acceptable when public hosting is restricted.
+
 ## Problem Statement
 
 Organizations and individuals routinely handle mixed document types (invoices, receipts, resumes, letters, and forms) containing sensitive personal and financial information. Manual sorting, privacy screening, data extraction, and document querying are slow and error-prone. DocuSafe AI aims to automate document classification, sensitive-data detection, structured extraction, citation-backed Q&A, and workflow orchestration in an incremental, resource-efficient system.
@@ -88,7 +90,8 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1, Phase 1.3 — OCR, Preprocessing, and Data Splitting (completed).
+- **Current Phase:** Stage 1, Phase 1.3 — OCR, Preprocessing, and Data Splitting (completed for existing `1,044` eligible documents; genuine `Invoice` and `Resume` blocker remains unresolved).
 - Extracted, cleaned, privacy-masked, deduplicated, and partitioned `1,044` eligible documents (`351` excluded with documented reasons) into `E:/DocuSafe_Data_V2/processed/` (`documents.csv`, `splits.csv`, `excluded.csv`).
-- **Known Blocker for Phase 1.4/1.5:** `Invoice` and `Resume` currently contain only synthetic/placeholder training documents and lack genuine real-world validation/test coverage. Reliable five-class real-world evaluation requires adding genuine authorized `Invoice` and `Resume` samples before model benchmarking.
+- **RVL-CDIP Academic Audit:** Investigated `aharley/rvl_cdip` (`https://adamharley.com/rvl-cdip/`) under the revised non-commercial academic scope. Acquisition was halted prior to writing files because: (1) historical `Resume` samples contain unredacted personal PII (DOBs, personal phones, family details) unsuitable for unencrypted `E:/DocuSafe_Data_V2` without an approved encrypted/redaction workflow, (2) `aharley/rvl_cdip` lacks Parquet shards and distributes a single `36.10 GiB` `.tar.gz` archive (streaming `40 MiB` yielded `0` `val` invoices and `1` `val` resume), and (3) UCSF Legacy Tobacco Document Library terms restrict redistribution and public deployment.
+- **Known Blocker for Phase 1.4/1.5:** `Invoice` (`94` synthetic train) and `Resume` (`172` synthetic + `16` placeholder train) still lack genuine real-world training, validation, and test coverage (`7` `Careerflow/ResumeBench` `real-anonymized` PDFs are reserved for independent evaluation only while awaiting Careerflow's response).
 - TF-IDF feature engineering, model training, calibration, and API endpoints are not yet implemented.
