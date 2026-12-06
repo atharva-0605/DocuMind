@@ -218,11 +218,13 @@ def run_v3_preprocessing(
     v3_excluded: list[dict[str, str]] = []
     v3_quality_passed: list[dict[str, str]] = []
     v3_meta_by_id = {r["doc_id"]: r for r in v3_new_manifest}
-    v3_extraction_methods: Counter[str] = Counter()
+    v3_raw_extraction_methods: Counter[str] = Counter()
+    v3_quality_passed_extraction_methods: Counter[str] = Counter()
 
     for r in v3_new_manifest:
         did = r["doc_id"]
         ext = cached[did]
+        v3_raw_extraction_methods[ext["extraction_method"]] += 1
         if ext["status"] != "ok":
             v3_excluded.append({"document_id": did, "label": r["document_class"], "exclusion_reason": ext["status"]})
             continue
@@ -236,7 +238,7 @@ def run_v3_preprocessing(
             v3_excluded.append({"document_id": did, "label": r["document_class"], "exclusion_reason": "unknown_in_supervised_split"})
             continue
 
-        v3_extraction_methods[ext["extraction_method"]] += 1
+        v3_quality_passed_extraction_methods[ext["extraction_method"]] += 1
         v3_quality_passed.append(
             {
                 "document_id": did,
@@ -386,6 +388,7 @@ def run_v3_preprocessing(
     rss_mb = proc.memory_info().rss / (1024 * 1024)
     peak_rss_mb = max(peak_rss_mb, rss_mb)
 
+    v3_eligible_extraction_methods = Counter(d["extraction_method"] for d in v3_final_docs)
     integrity_report = {
         "v2_manifest_rows": len(manifest_rows) - len(v3_new_manifest),
         "v2_eligible_preserved": len(v2_docs),
@@ -394,7 +397,9 @@ def run_v3_preprocessing(
         "v3_new_eligible": len(v3_final_docs),
         "v3_new_excluded": len(v3_excluded),
         "v3_new_exclusion_reasons": dict(Counter(r["exclusion_reason"] for r in v3_excluded)),
-        "v3_new_extraction_methods": dict(v3_extraction_methods),
+        "v3_new_raw_extraction_methods": dict(v3_raw_extraction_methods),
+        "v3_new_quality_passed_extraction_methods": dict(v3_quality_passed_extraction_methods),
+        "v3_new_eligible_extraction_methods": dict(v3_eligible_extraction_methods),
         "v3_new_word_stats": v3_word_stats,
         "combined_total_manifest_rows": len(manifest_rows),
         "combined_total_eligible": len(combined_docs),

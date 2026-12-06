@@ -62,11 +62,14 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── download_data.py
 │   ├── evaluate.py
 │   ├── expand_data_v3.py
+│   ├── features_v3.py
 │   ├── improve_v2.py
+│   ├── predict_v3.py
 │   ├── preprocess.py
 │   ├── preprocess_v3.py
 │   ├── rejection.py
-│   └── train.py
+│   ├── train.py
+│   └── train_v3.py
 ├── data/
 │   ├── raw/
 │   └── processed/
@@ -80,7 +83,8 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── test_preprocessing.py
 │   ├── test_training.py
 │   ├── test_v2_reliability.py
-│   └── test_v3_dataset.py
+│   ├── test_v3_dataset.py
+│   └── test_v3_model.py
 ├── .env.example
 ├── .gitignore
 ├── DATASETS.md
@@ -121,7 +125,8 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1 **Phases 1.1–1.7.2 Completed** — Local FastAPI Document Classification API remains pinned to SHA-256-verified **Version 2** (`models/v2/`), while **Phase 1.7.2** built the expanded Version 3 corpus at `E:/DocuSafe_Data_V3` (`2,227` raw / `2,122` eligible documents) ready for Phase 1.7.3 training without modifying V1/V2 models or `E:/DocuSafe_Data_V2`.
+- **Current Phase:** Stage 1 **Phases 1.1–1.7.3 Completed** — Local FastAPI Document Classification API remains pinned to SHA-256-verified **Version 2** (`models/v2/`, `models/active_model.json`), while **Phase 1.7.3** trained, calibrated, tuned Unknown rejection on, and froze candidate **Version 3** under `models/v3/` ready for Phase 1.7.4 independent evaluation.
+- **Phase 1.7.3 Version 3 Candidate Summary (`models/v3/`, `B_word_char_C2.0` + OOF Sigmoid Calibration + Class Familiarity Consensus):** Evaluated strictly on `1,098` training and `389` development documents (`258` known + `131` Unknown; zero test leakage). On identical development partitions vs. Version 2: known closed-set accuracy rose `92.64% -> 98.06%` (`+5.42 pp`), genuine known accuracy `88.76% -> 97.04%` (`+8.28 pp`), accepted known accuracy `93.83% -> 100.00%` (`+6.17 pp` at `95.35%` acceptance), Unknown rejection `54.96% -> 72.52%` (`+17.56 pp`), open-set dev accuracy `77.12% -> 87.66%` (`+10.54 pp`), and ECE improved `0.0599 -> 0.0078` (with single-source holdout and latency tradeoffs documented in [docs/v3_model_development.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/v3_model_development.md)). Version 2 remains active until Phase 1.7.4 independent evaluation.
 - **Phase 1.7.2 Dataset Expansion Summary (`E:/DocuSafe_Data_V3`):** Preserves all `1,402` raw / `1,326` eligible Version 2 documents untouched by reference and adds `825` newly acquired (`796` eligible, `143.07 MiB`) documents across `ICDAR2019-SROIE` (`Receipt`), `FATURA2` (`Invoice`, synthetic template-isolated), `FEC Advisory Opinions` (`Letter`), `U.S. IRS Blank Forms` (`Form`), and `CUAD` / `Panhapich Bank Statements` / `PubLayNet` (`Unknown`), establishing `262` fresh independent test documents (`test_fresh_genuine = 104`, `test_fresh_synthetic = 40`, `unknown_test_fresh = 118`). Genuine `Invoice`, genuine training `Resume`, educational fee receipts, and medical receipts remain documented blockers. See [DATASETS.md](file:///c:/Users/DELL/Desktop/RAG%20Project/DATASETS.md) and [docs/dataset_expansion_plan.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/dataset_expansion_plan.md).
 - **Local Integration & Readiness (Phase 1.6):** Implemented modular FastAPI server ([backend/main.py](file:///c:/Users/DELL/Desktop/RAG%20Project/backend/main.py)) with one-time lifespan verification (`load_verified_predictor`), streaming upload limits (`10 MiB` file / `30 MiB` batch / `5` files / `20` pages / `25 MP` / `100,000` chars / `60s` timeout / `1` concurrent OCR op), magic-byte validation (`PDF`, `PNG`, `JPG`, `JPEG`, `TIFF`), training-consistent normalization + PII masking (`clean_and_mask_text`), temporary file cleanup, and standardized HTTP error handling.
 - **Stage 1 Baseline Performance Summary (V2 Active):**
