@@ -23,11 +23,18 @@ data/raw/*
 data/processed/*
 !data/processed/.gitkeep
 
-# Trained model artifacts (keep directory tracked via .gitkeep)
+# Trained model artifacts (keep directory structure tracked via .gitkeep)
 models/*
 !models/.gitkeep
+!models/pii/
+models/pii/*
+!models/pii/.gitkeep
 *.joblib
 *.pkl
+*.safetensors
+*.bin
+*.pt
+*.onnx
 
 # Temporary and log files
 *.tmp

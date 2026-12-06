@@ -16,12 +16,15 @@
 - [x] Phase 1.7.3: Version 3 model development.
 - [x] Phase 1.7.4: Fresh evaluation, API integration and backend hardening.
 
-## Stage 2 — Deep Learning
+## Stage 2 — Deep Learning (Sensitive Information Detection)
 
-- [ ] Phase 2.1: Dataset selection.
-- [ ] Phase 2.2: Data preparation and tokenization.
-- [ ] Phase 2.3: DistilBERT fine-tuning.
-- [ ] Phase 2.4: Evaluation and privacy detection integration.
+- [x] Phase 2.1: Project initialization, entity schema and dataset research.
+- [ ] Phase 2.2: Dataset acquisition and organization.
+- [ ] Phase 2.3: Data preprocessing, tokenization and label alignment.
+- [ ] Phase 2.4: Baseline development and DistilBERT fine-tuning.
+- [ ] Phase 2.5: Model evaluation and reliability improvement.
+- [ ] Phase 2.6: Sensitive information masking and redaction.
+- [ ] Phase 2.7: FastAPI integration, testing and documentation.
 
 ## Stage 3 — Generative AI
 

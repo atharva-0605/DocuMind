@@ -57,6 +57,10 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │       └── file_validation.py
 ├── ml/
 │   ├── __init__.py
+│   ├── pii/
+│   │   ├── __init__.py
+│   │   ├── config.py
+│   │   └── schema.py
 │   ├── calibrate.py
 │   ├── config.py
 │   ├── download_data.py
@@ -85,6 +89,7 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 │   ├── test_evaluation.py
 │   ├── test_phase174_eval.py
 │   ├── test_preprocessing.py
+│   ├── test_stage2_pii_init.py
 │   ├── test_training.py
 │   ├── test_v2_reliability.py
 │   ├── test_v3_dataset.py
@@ -140,7 +145,7 @@ Organizations and individuals routinely handle mixed document types (invoices, r
   - All `58` automated tests pass and live `uvicorn` smoke/closure tests (`6.50s` cold startup, `206.48 MiB` RSS, `13.69 ms` warm `/classify/text`, `0` temp leaks) verified cleanly.
 - **Stage 1 Documented Limitations (Non-Production Academic Baseline):**
   - Genuine real-world `Invoice` and broad genuine `Resume` training datasets remain blocked; tabular Unknown documents (`22.86%` bank statements, `24.24%` PubLayNet pages in V3) still produce moderate false acceptances; V2 struggles under modern distribution shift (`51.15%` fresh open-set) while V3 struggles on unseen degraded `drew-ipp` scans (`50.00%` historical synthetic). Authentication, HTTPS, distributed rate limiting, and dataset license review are required before any public exposure.
-- Stage 2 (DistilBERT PII detection), Stage 3 (Gemini extraction), Stage 4 (RAG), and Stage 5 (LangGraph) are not yet implemented.
+- Stage 2 **Phase 2.1 Initialized (`PARTIAL GO`)**: Created isolated PII package ([ml/pii/](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/schema.py)), external workspace `E:/DocuSafe_PII_Data/{raw,interim,processed,external,reports}`, 9-category (`19` BIO tag) schema, extraction/masking privacy audit ([docs/stage2_overview.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_overview.md), [docs/pii_entity_schema.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_entity_schema.md)), and verified dataset comparison ([docs/pii_dataset_research.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_dataset_research.md)) selecting `nvidia/Nemotron-PII` (`CC-BY-4.0`) + English `gretelai/synthetic_pii_finance_multilingual` (`Apache-2.0`) with `distilbert/distilbert-base-cased`. Stage 2 weights/training, Stage 3 (Gemini extraction), Stage 4 (RAG), and Stage 5 (LangGraph) are not yet implemented.
 
 ## Running the Local Classification API (Phase 1.6)
 
