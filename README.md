@@ -29,14 +29,32 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 ## Stage 1 Technology Stack
 
 - **Language:** Python 3.12
-- **Data & ML:** `numpy`, `pandas`, `scikit-learn`, `joblib`, `matplotlib`
+- **Data & ML:** `numpy`, `pandas`, `scikit-learn`, `scipy`, `joblib`, `matplotlib`
 - **Document & OCR:** `pymupdf`, `pytesseract`, `Pillow`, Tesseract OCR (`tesseract`)
+- **Local API & Validation:** `fastapi`, `uvicorn`, `python-multipart`, `pydantic`, `pydantic-settings`, `httpx`
 - **Configuration & Testing:** `python-dotenv`, `pytest`
 
 ## Project Structure
 
 ```text
 .
+├── backend/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── dependencies.py
+│   ├── main.py
+│   ├── schemas.py
+│   ├── routes/
+│   │   ├── classification.py
+│   │   ├── health.py
+│   │   └── model.py
+│   ├── services/
+│   │   ├── classification_service.py
+│   │   ├── document_service.py
+│   │   └── model_service.py
+│   └── utils/
+│       ├── exceptions.py
+│       └── file_validation.py
 ├── ml/
 │   ├── __init__.py
 │   ├── calibrate.py
@@ -53,6 +71,7 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 ├── models/
 │   └── v2/
 ├── tests/
+│   ├── test_api.py
 │   ├── test_dataset.py
 │   ├── test_environment.py
 │   ├── test_evaluation.py
@@ -99,14 +118,60 @@ Organizations and individuals routinely handle mixed document types (invoices, r
 
 ## Current Project Status
 
-- **Current Phase:** Stage 1, Phase 1.5.1 — Reliability, Temperature Calibration, Multi-Signal Unknown Detection, and Local Deployment Readiness (completed; active model `v2` in `models/v2/`, preserving `v1` untouched in `models/`).
-- **Dataset & Partitions (Phase 1.3):** `1,326` eligible documents (`76` excluded) in `E:/DocuSafe_Data_V2/processed/`: `718` `train`, `95` `validation_genuine`, `89` `validation_synthetic`, `102` `test_genuine` (including `7` `Careerflow/ResumeBench` `real-anonymized` PDFs), `186` `test_synthetic`, `51` `unknown_val`, and `85` `unknown_test`. No untouched local files remain for fresh independent V2 testing.
-- **Version 1 Baseline (Phase 1.4 & 1.5):** Word TF-IDF `(1,2)` + uncalibrated `LogisticRegression` (`max_prob >= 0.30, margin >= 0.05`): CV macro-F1 `0.9970`, source-held-out `63.49%` (`macro_f1=0.5808`), `validation_genuine` log loss `0.6138` (ECE `0.3945`, accuracy `97.89%`), `unknown_val` rejection `50.98%`, and historical `unknown_test` rejection `38.82%`.
-- **Version 2 Reliability Improvement (Phase 1.5.1):**
-  - **Features & Source Diagnostic:** Word TF-IDF `(1,2)` + `LogisticRegression(C=1.0)` retained over `word+char_wb` candidates (which reduced `validation_genuine` accuracy `97.89% -> 95.79%`, slowed training `~4x`, and reduced genuine similarity AUROC `0.911 -> 0.839`). Multi-split source-held-out mean accuracy was `61.15%`.
-  - **Temperature Scaling (`T=0.1202`, OOF-fitted):** Preserved `100%` of argmax rankings (`validation_genuine` accuracy `97.89%`) while reducing `validation_genuine` log loss `0.6138 -> 0.1083` and ECE `0.3945 -> 0.0398`.
-  - **Multi-Signal Rejection (`Strategy 2: max_prob + margin + OOF TF-IDF familiarity consensus`):** Frozen thresholds (`max_prob >= 0.70`, `margin >= 0.05`, and consensus reject if `max_prob < 0.95 AND max_train_similarity < 0.12`) raised `unknown_val` rejection from **`50.98%` -> `70.59%`** while maintaining `validation_genuine` acceptance `90.53%`, accepted accuracy `98.84%`, and `validation_synthetic` `100.00%`.
-  - **Historical Benchmark Comparison (reused V1 test partitions, NOT fresh independent validation):** `unknown_test` rejection improved from `38.82%` -> **`58.82%`** (`50/85`), `test_genuine` acceptance was `90.20%` (`98.91%` accepted accuracy), and `Careerflow/ResumeBench` scored `7/7` (`100.00%`).
-  - **Local Integration Readiness:** [rejection.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/rejection.py) provides `load_verified_predictor` (SHA-256 verification) and `predict_documents` (input checks, zero-text logging privacy, confidence caveat, and manual review flags).
-- **Known Limitations (Not Production-Certified):** `Invoice` remains synthetic (`0` genuine samples), `Resume` training remains synthetic/placeholder (`7` real test PDFs), cross-source generalization remains limited (`61.15%` 3-split mean), `unknown_test` false acceptance remains `41.18%` under historical comparison, and public deployment requires separate upstream license review.
-- Classification API (`Phase 1.6`), DistilBERT PII detection, Gemini extraction, RAG, and LangGraph orchestration are not yet implemented.
+- **Current Phase:** Stage 1 **Completed** (Phases 1.1–1.6) — Local FastAPI Document Classification API integrating the SHA-256-verified Version 2 TF-IDF + Temperature-Scaled Logistic Regression classifier (`models/v2/`, preserving Version 1 in `models/`).
+- **Local Integration & Readiness (Phase 1.6):** Implemented modular FastAPI server ([backend/main.py](file:///c:/Users/DELL/Desktop/RAG%20Project/backend/main.py)) with one-time lifespan verification (`load_verified_predictor`), streaming upload limits (`10 MiB` file / `30 MiB` batch / `5` files / `20` pages / `25 MP` / `100,000` chars / `60s` timeout / `1` concurrent OCR op), magic-byte validation (`PDF`, `PNG`, `JPG`, `JPEG`, `TIFF`), training-consistent normalization + PII masking (`clean_and_mask_text`), temporary file cleanup, and standardized HTTP error handling.
+- **Stage 1 Baseline Performance Summary (V2 Active):**
+  - Training 5-fold CV accuracy `99.72%` (`macro_f1 = 0.9970`), 3-split source-held-out mean accuracy `61.15%`.
+  - Genuine dev validation (`n=95`): closed-set accuracy `97.89%`, log loss `0.1083` (`T=0.1202`), acceptance `90.53%`, accepted accuracy `98.84%`; Synthetic dev validation (`n=89`): `100.00%` acceptance and accuracy; `unknown_val` (`n=51`): rejection `70.59%`.
+  - Historical test benchmark (reused V1 splits, not fresh independent validation): `unknown_test` rejection `58.82%` (`41.18%` false acceptance), `test_genuine` acceptance `90.20%` (`98.91%` accepted accuracy), `Careerflow/ResumeBench` `7/7` (`100.00%`).
+- **Documented Version 2 Limitations (Functional Local Baseline — Not Production-Certified):**
+  - Genuine `Invoice` training and evaluation coverage is unavailable (`Invoice` relies on synthetic data); `Resume` training remains synthetic/placeholder-based with only `7` real test PDFs evaluated.
+  - Cross-source generalization remains limited (`61.15%` mean source-held-out accuracy), `unknown_val` rejection is `70.59%` (historical `unknown_test` rejection `58.82%`, false acceptance `41.18%`), and Version 2 lacks fresh independent evaluation on untouched held-out data.
+  - Model confidence is an estimated score, not a guarantee of correctness or document authenticity. Authentication, HTTPS, deployment-level rate limiting, monitoring, and upstream dataset license/privacy review are required before any public exposure.
+- Stage 2 (DistilBERT PII detection), Stage 3 (Gemini extraction), Stage 4 (RAG), and Stage 5 (LangGraph) are not yet implemented.
+
+## Running the Local Classification API (Phase 1.6)
+
+Start the single-worker local server on `127.0.0.1:8000` (requires `models/active_model.json`, `models/v2/*`, and Tesseract OCR with `eng`):
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+- **Interactive OpenAPI Docs:** `http://127.0.0.1:8000/docs` (Swagger UI), `http://127.0.0.1:8000/redoc`, `http://127.0.0.1:8000/openapi.json`
+- **Endpoints:**
+  - `GET /api/v1/health` — Process liveness check
+  - `GET /api/v1/ready` — Verifies V2 model SHA-256 integrity and Tesseract `eng` availability (HTTP `503` if unavailable)
+  - `GET /api/v1/model/info` — Public classifier metadata, thresholds, supported formats, and limitations
+  - `POST /api/v1/classify` — Single multipart upload (`PDF`, `PNG`, `JPG`, `JPEG`, `TIFF`)
+  - `POST /api/v1/classify/batch` — Multi-file upload (up to `5` files, `30 MiB` total)
+  - `POST /api/v1/classify/text` — JSON raw text classification (`{"text": "..."}`)
+
+**Example Request & Illustrative Response (`POST /api/v1/classify`):**
+
+```powershell
+curl.exe -s -F "file=@sample_letter.pdf" http://127.0.0.1:8000/api/v1/classify
+```
+
+```json
+{
+  "request_id": "example-uuid",
+  "status": "success",
+  "filename": "sample_letter.pdf",
+  "predicted_label": "Letter",
+  "candidate_known_class": "Letter",
+  "confidence": 1.0,
+  "probability_margin": 1.0,
+  "document_familiarity": {"centroid_similarity": 0.74, "max_train_similarity": 0.83},
+  "accepted": true,
+  "rejection_reasons": [],
+  "manual_review_recommended": false,
+  "review_status": "Classification suggested",
+  "model_version": "v2",
+  "extraction_method": "native_pdf",
+  "page_count": 1,
+  "processing_time_ms": 52.6,
+  "confidence_disclaimer": "Model confidence is an estimated baseline score, not a guarantee of correctness, document authenticity, or supported-category membership."
+}
+```
+*(Illustrative documentation example matching actual runtime schema; all live responses come from the verified V2 model and return `400`/`413`/`415`/`422`/`429`/`503`/`504` structured `ErrorResponse` JSON on invalid/over-limit/unavailable requests.)*

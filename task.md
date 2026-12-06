@@ -1,6 +1,6 @@
 # DocuSafe AI — Development Roadmap
 
-> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Phase 1.5.1 reliability improvement completed with V2 active in `models/v2/` and V1 preserved in `models/`, ready for Phase 1.6 local integration).
+> **Scope:** Non-commercial academic and portfolio project (six-stage technical roadmap unchanged; Stage 1 completed through Phase 1.6 local FastAPI classification API wrapping verified Version 2 artifacts, with documented reliability limitations; ready for Stage 2).
 
 ## Stage 1 — Machine Learning
 
@@ -10,7 +10,7 @@
 - [x] Phase 1.4: TF-IDF and model training.
 - [x] Phase 1.5: Evaluation, calibration and Unknown detection.
 - [x] Phase 1.5.1: Model reliability, temperature calibration and multi-signal Unknown detection.
-- [ ] Phase 1.6: Model persistence and classification API.
+- [x] Phase 1.6: Model persistence and classification API.
 
 ## Stage 2 — Deep Learning
 

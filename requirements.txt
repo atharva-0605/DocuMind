@@ -11,3 +11,11 @@ joblib==1.6.0
 matplotlib==3.11.2
 python-dotenv==1.2.4
 pytest==9.2.0
+
+# Stage 1, Phase 1.6 (Local FastAPI Backend & Integration Testing)
+fastapi==0.165.2
+uvicorn==0.55.0
+python-multipart==0.0.34
+pydantic==2.14.4
+pydantic-settings==2.16.4
+httpx==0.29.0

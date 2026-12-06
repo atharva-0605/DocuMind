@@ -1,0 +1,73 @@
+"""Application settings and operational limits for DocuSafe AI local API."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ml.config import PROJECT_ROOT, resolve_models_dir, resolve_tesseract_cmd
+
+
+class Settings(BaseSettings):
+    """Configurable local FastAPI server, upload, OCR, and security settings."""
+
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "DocuSafe AI — Document Classification API"
+    app_version: str = "0.1.0"
+    api_prefix: str = "/api/v1"
+
+    api_host: str = Field(default="127.0.0.1")
+    api_port: int = Field(default=8000, ge=1, le=65535)
+
+    # Strict CORS origins (never wildcard '*' with allow_credentials=True)
+    cors_allowed_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://127.0.0.1:3000",
+            "http://localhost:3000",
+            "http://127.0.0.1:8000",
+        ]
+    )
+
+    models_dir: Path = Field(default_factory=resolve_models_dir)
+    tesseract_cmd: str | None = Field(default_factory=resolve_tesseract_cmd)
+    expected_active_version: str = "v2"
+
+    # Upload & processing safeguards
+    max_file_size_bytes: int = Field(default=10 * 1024 * 1024, gt=0)  # 10 MiB
+    max_batch_files: int = Field(default=5, ge=1, le=20)
+    max_batch_size_bytes: int = Field(default=30 * 1024 * 1024, gt=0)  # 30 MiB
+    max_document_pages: int = Field(default=20, ge=1, le=100)
+    max_image_pixels: int = Field(default=25_000_000, ge=100_000)  # 25 MP
+    max_extracted_text_chars: int = Field(default=100_000, ge=100)
+    max_processing_seconds: int = Field(default=60, ge=5, le=300)
+    max_concurrent_ocr: int = Field(default=1, ge=1, le=4)
+    ocr_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
+
+    @field_validator("models_dir", mode="before")
+    @classmethod
+    def _empty_models_dir_to_default(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return resolve_models_dir()
+        return Path(v).expanduser().resolve()
+
+    @field_validator("tesseract_cmd", mode="before")
+    @classmethod
+    def _empty_tesseract_to_default(cls, v: Any) -> str | None:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return resolve_tesseract_cmd()
+        return str(v).strip()
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached runtime Settings instance."""
+    return Settings()

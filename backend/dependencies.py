@@ -1,0 +1,45 @@
+"""FastAPI dependency providers for settings, model service, OCR concurrency, and request IDs."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+
+from fastapi import Request
+
+from backend.config import Settings, get_settings
+from backend.services.model_service import ModelService
+
+
+def get_app_settings(request: Request) -> Settings:
+    """Return runtime Settings stored on app.state or fallback cached settings."""
+    cfg = getattr(request.app.state, "settings", None)
+    return cfg if cfg is not None else get_settings()
+
+
+def get_model_service(request: Request) -> ModelService:
+    """Return singleton ModelService initialized during FastAPI lifespan."""
+    svc: ModelService | None = getattr(request.app.state, "model_service", None)
+    if svc is None:  # pragma: no cover - defensive fallback if lifespan wasn't entered
+        svc = ModelService(get_app_settings(request))
+        svc.load_active_model()
+        request.app.state.model_service = svc
+    return svc
+
+
+def get_ocr_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return bounded OCR concurrency semaphore stored on app.state."""
+    sem: asyncio.Semaphore | None = getattr(request.app.state, "ocr_semaphore", None)
+    if sem is None:  # pragma: no cover - defensive fallback
+        sem = asyncio.Semaphore(get_app_settings(request).max_concurrent_ocr)
+        request.app.state.ocr_semaphore = sem
+    return sem
+
+
+def get_request_id(request: Request) -> str:
+    """Return request correlation UUID."""
+    rid = getattr(request.state, "request_id", None)
+    if not rid:
+        rid = str(uuid.uuid4())
+        request.state.request_id = rid
+    return str(rid)
