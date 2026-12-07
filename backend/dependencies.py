@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import Request
 
 from backend.config import Settings, get_settings
+from backend.services.agent_service import AgentAPIService
 from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
@@ -109,6 +110,30 @@ def get_rag_api_service(request: Request) -> RAGAPIService:
             pii_service=get_pii_service(request),
         )
         request.app.state.rag_api_service = svc
+    return svc
+
+
+def get_agent_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return bounded Stage 5 agent execution concurrency semaphore stored on app.state."""
+    sem: asyncio.Semaphore | None = getattr(request.app.state, "agent_semaphore", None)
+    if sem is None:  # pragma: no cover - defensive fallback
+        sem = asyncio.Semaphore(get_app_settings(request).max_concurrent_agents)
+        request.app.state.agent_semaphore = sem
+    return sem
+
+
+def get_agent_api_service(request: Request) -> AgentAPIService:
+    """Return singleton Stage 5 AgentAPIService initialized during FastAPI lifespan."""
+    svc: AgentAPIService | None = getattr(request.app.state, "agent_api_service", None)
+    if svc is None:  # pragma: no cover - defensive fallback
+        svc = AgentAPIService(
+            get_app_settings(request),
+            model_service=get_model_service(request),
+            pii_service=get_pii_service(request),
+            rag_api_service=get_rag_api_service(request),
+        )
+        svc.initialize_startup()
+        request.app.state.agent_api_service = svc
     return svc
 
 

@@ -46,3 +46,7 @@ sentence-transformers==6.3.0
 # Stage 4, Phase 4.3 (PostgreSQL + pgvector Persistent Storage)
 psycopg[binary]==3.3.9
 pgvector==0.5.1
+
+# Stage 5, Phases 5.2 & 5.3 (LangGraph Workflow Orchestration & Bounded Google ADK Intent Integration)
+langgraph==1.2.25
+google-adk==2.16.0

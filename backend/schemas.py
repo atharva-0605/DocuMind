@@ -827,3 +827,225 @@ class RAGQACancelResponse(BaseModel):
     cancelled: bool
     message: str
     production_approved: Literal[False] = False
+
+
+# =============================================================================
+# Stage 5 — Agentic Workflow (LangGraph + Google ADK) Schemas
+# =============================================================================
+
+AgentWorkflowIntentLiteral = Literal[
+    "document_classification",
+    "privacy_inspection",
+    "privacy_masking",
+    "privacy_inspection_and_masking",
+    "document_analysis_and_validation",
+    "document_indexing",
+    "document_search",
+    "grounded_question_answering",
+    "combined_document_analysis",
+]
+
+AgentMaskingModeLiteral = Literal["entity_replacement", "partial_masking", "complete_redaction"]
+
+
+class AgentReadyResponse(BaseModel):
+    """Sanitized Stage 5 readiness report without exposing credentials or DSNs."""
+
+    status: Literal["disabled", "ready", "degraded"]
+    agent_enabled: bool
+    adk_enabled: bool
+    orchestrator_ready: bool
+    stage1_ready: bool
+    stage2_ready: bool
+    stage3_ready: bool
+    stage4_ready: bool
+    rag_enabled: bool
+    genai_enabled: bool
+    api_key_configured: bool
+    configured_gemini_model: str
+    external_tracing_enabled: Literal[False] = False
+    max_tool_executions: int = Field(ge=1)
+    max_workflow_duration_seconds: float = Field(gt=0.0)
+    approval_expiration_seconds: float = Field(gt=0.0)
+    max_adk_attempts: int = Field(ge=1)
+    active_workflows: int = Field(ge=0)
+    active_sessions: int = Field(ge=0)
+    max_sessions: int = Field(ge=1)
+    session_ttl_seconds: float = Field(gt=0.0)
+    auth_mode: Literal["local_dev_ephemeral_session"] = "local_dev_ephemeral_session"
+    production_approved: Literal[False] = False
+    reason: str | None = None
+
+
+class AgentSessionCreateRequest(BaseModel):
+    """Optional TTL configuration when creating a protected Stage 5 local-dev session."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"example": {"ttl_seconds": 1800.0}},
+    )
+
+    ttl_seconds: float | None = Field(
+        default=None,
+        gt=10.0,
+        le=7200.0,
+        description="Optional custom session TTL in seconds (capped at 7200s).",
+    )
+
+
+class AgentSessionCreateResponse(BaseModel):
+    """Protected local-dev session credentials shared safely with Stage 4 ownership scope."""
+
+    request_id: str
+    session_id: str
+    owner_id: str
+    session_access_token: str = Field(
+        ...,
+        description="Scoped session token required as X-Agent-Session-Token alongside X-Agent-Session-ID.",
+    )
+    token_headers: tuple[str, str] = ("X-Agent-Session-ID", "X-Agent-Session-Token")
+    expires_in_seconds: float = Field(gt=0.0)
+    auth_mode: Literal["local_dev_ephemeral_session"] = "local_dev_ephemeral_session"
+    session_policy_note: str
+    production_approved: Literal[False] = False
+
+
+class AgentWorkflowStartRequest(BaseModel):
+    """JSON body payload for starting an agent workflow (natural language or explicit intent)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "user_request": "Classify this invoice and check for sensitive PII.",
+                "text": "INVOICE INV-101 Total USD 250.00",
+                "masking_mode": "entity_replacement",
+            }
+        },
+    )
+
+    user_request: str | None = Field(default=None, max_length=4000)
+    explicit_intent: AgentWorkflowIntentLiteral | None = None
+    text: str | None = Field(default=None, max_length=100_000)
+    query: str | None = Field(default=None, max_length=2000)
+    document_id: str | None = Field(default=None, max_length=96)
+    document_name: str | None = Field(default=None, max_length=160)
+    document_category: Stage4CategoryLiteral | None = None
+    manual_category_override: Stage3ConfirmCategoryLiteral | None = None
+    masking_mode: AgentMaskingModeLiteral = "entity_replacement"
+    caller_redactions: list[str] = Field(default_factory=list, max_length=32)
+    include_summary_checkpoint: bool = False
+
+
+class AgentPendingApprovalSchema(BaseModel):
+    """Non-sensitive pending human approval checkpoint descriptor."""
+
+    gate_type: str
+    reference_id: str
+    permitted_operation: str
+    payload_sha256: str
+    suggested_label: str | None = None
+    privacy_warnings: list[str] = Field(default_factory=list)
+    blocking_concerns: list[str] = Field(default_factory=list)
+    expires_in_seconds: float | None = None
+    reason: str
+    review_required: Literal[True] = True
+
+
+class AgentWorkflowResponse(BaseModel):
+    """Privacy-safe structured API response returning only fields relevant to the workflow."""
+
+    request_id: str
+    workflow_id: str
+    status: str
+    detected_intent: str | None = None
+    executed_tools: list[str] = Field(default_factory=list)
+    fresh_review_required: bool | None = None
+    classification_result: dict[str, Any] | None = None
+    privacy_review_status: dict[str, Any] | None = None
+    pii_result: dict[str, Any] | None = None
+    extraction_result: dict[str, Any] | None = None
+    validation_result: dict[str, Any] | None = None
+    summary_result: dict[str, Any] | None = None
+    indexing_result: dict[str, Any] | None = None
+    search_result: dict[str, Any] | None = None
+    qa_result: dict[str, Any] | None = None
+    adk_recommendation: dict[str, Any] | None = None
+    verified_citations: list[dict[str, Any]] | None = None
+    pending_approval: AgentPendingApprovalSchema | None = None
+    clarification_required: bool | None = None
+    clarification_message: str | None = None
+    processing_time_ms: float = Field(ge=0.0)
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    checkpoint_cleaned_up: bool = False
+    production_approved: Literal[False] = False
+
+
+class AgentWorkflowReviewResponse(BaseModel):
+    """Exact sanitized outbound preview, SHA-256 hash, checkpoint ID, and privacy warnings awaiting approval."""
+
+    request_id: str
+    workflow_id: str
+    gate_type: str
+    checkpoint_id: str
+    permitted_operation: str
+    payload_sha256: str
+    proposed_outbound_payload: str
+    suggested_label: str | None = None
+    privacy_warnings: list[str] = Field(default_factory=list)
+    blocking_concerns: list[str] = Field(default_factory=list)
+    expires_in_seconds: float | None = None
+    reason: str
+    anonymization_disclaimer: str = PRIVACY_REVIEW_DISCLAIMER
+    review_required: Literal[True] = True
+    production_approved: Literal[False] = False
+
+
+class AgentWorkflowResumeRequest(BaseModel):
+    """Explicit human authorization, rejection, classification override, or redaction update."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "approved": True,
+                "expected_payload_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "confirm_semantic_suggestion": True,
+                "additional_redactions": [],
+            }
+        },
+    )
+
+    approved: bool = Field(..., description="True authorizes the pending step; False rejects cleanly.")
+    expected_payload_sha256: str = Field(
+        ...,
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Exact 64-char SHA-256 fingerprint returned by GET /api/v1/agents/workflows/{workflow_id}/review.",
+    )
+    manual_category_override: Stage3ConfirmCategoryLiteral | None = Field(
+        default=None,
+        description="Optional explicit document category correction.",
+    )
+    confirm_semantic_suggestion: bool = Field(
+        default=True,
+        description="Whether to confirm the Stage 3 semantic classification suggestion.",
+    )
+    additional_redactions: list[str] = Field(
+        default_factory=list,
+        max_length=32,
+        description="Optional literal substrings to redact before transmission; forces fresh /review when payload changes.",
+    )
+
+
+class AgentWorkflowCancelResponse(BaseModel):
+    """Confirmation of agent workflow cancellation and checkpoint/artifact cleanup."""
+
+    request_id: str
+    workflow_id: str
+    cancelled: bool
+    checkpoint_cleaned_up: bool
+    message: str
+    production_approved: Literal[False] = False

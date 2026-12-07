@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
@@ -18,8 +19,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.config import Settings, get_settings
-from backend.routes import analysis, classification, documents, health, model, pii, rag
+from backend.routes import agents, analysis, classification, documents, health, model, pii, rag
 from backend.schemas import ErrorResponse
+from backend.services.agent_service import AgentAPIService
 from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
@@ -51,9 +53,12 @@ class RequestContextAndBodyLimitMiddleware:
             f"{prefix}/genai",
             f"{prefix}/analysis",
             f"{prefix}/rag",
+            f"{prefix}/agents",
         )
         self._analysis_prefix = f"{prefix}/analysis/"
         self._rag_qa_prefix = f"{prefix}/rag/qa/"
+        self._agent_workflows_path = f"{prefix}/agents/workflows"
+        self._agent_workflows_prefix = f"{prefix}/agents/workflows/"
         self._route_limits: dict[str, int] = {
             f"{prefix}/classify": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/classify/batch": (
@@ -68,18 +73,32 @@ class RequestContextAndBodyLimitMiddleware:
             f"{prefix}/rag/session": settings.max_text_request_bytes,
             f"{prefix}/rag/search": settings.max_text_request_bytes,
             f"{prefix}/rag/qa/prepare": settings.max_text_request_bytes,
+            f"{prefix}/agents/session": settings.max_text_request_bytes,
         }
 
-    def _resolve_body_limit(self, method: str, path: str) -> int | None:
+    def _resolve_body_limit(
+        self, method: str, path: str, headers: Sequence[tuple[bytes, bytes]] | list[tuple[bytes, bytes]]
+    ) -> int | None:
         if method != "POST":
             return None
         if path in self._route_limits:
             return self._route_limits[path]
+        if path == self._agent_workflows_path:
+            ctype = ""
+            for k, v in headers:
+                if k.lower() == b"content-type":
+                    ctype = v.decode("latin1").split(";", 1)[0].strip().lower()
+                    break
+            if ctype == "multipart/form-data":
+                return self.settings.max_file_size_bytes + self.settings.max_multipart_overhead_bytes
+            return self.settings.max_text_request_bytes
         if path.startswith(self._analysis_prefix) and (
             path.endswith("/authorize") or path.endswith("/confirm-classification")
         ):
             return self.settings.max_text_request_bytes
         if path.startswith(self._rag_qa_prefix) and path.endswith("/authorize"):
+            return self.settings.max_text_request_bytes
+        if path.startswith(self._agent_workflows_prefix) and path.endswith("/resume"):
             return self.settings.max_text_request_bytes
         return None
 
@@ -96,7 +115,8 @@ class RequestContextAndBodyLimitMiddleware:
 
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", ""))
-        body_limit = self._resolve_body_limit(method, path)
+        raw_headers = scope.get("headers", [])
+        body_limit = self._resolve_body_limit(method, path, raw_headers)
 
         if body_limit is not None:
             for k, v in scope.get("headers", []):
@@ -197,6 +217,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         application.state.pii_semaphore = asyncio.Semaphore(settings.max_concurrent_pii)
         application.state.genai_semaphore = asyncio.Semaphore(settings.max_concurrent_genai)
         application.state.rag_semaphore = asyncio.Semaphore(settings.max_concurrent_rag)
+        application.state.agent_semaphore = asyncio.Semaphore(settings.max_concurrent_agents)
         workers: set[asyncio.Task[Any]] = set()
         application.state.active_workers = workers
 
@@ -223,6 +244,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         rag_api_svc.warm_startup_if_enabled()
         application.state.rag_api_service = rag_api_svc
 
+        agent_api_svc = AgentAPIService(
+            settings,
+            model_service=svc,
+            pii_service=pii_svc,
+            rag_api_service=rag_api_svc,
+        )
+        agent_api_svc.initialize_startup()
+        application.state.agent_api_service = agent_api_svc
+
         startup_ms = (time.perf_counter() - t0) * 1000.0
         application.state.startup_time_ms = round(startup_ms, 2)
         _logger.info(
@@ -245,6 +275,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            agent_api_svc.shutdown_cleanup()
             rag_api_svc.shutdown_cleanup()
             genai_wf_svc.shutdown_cleanup()
 
@@ -321,6 +352,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     application.include_router(analysis.genai_router, prefix=settings.api_prefix)
     application.include_router(analysis.analysis_router, prefix=settings.api_prefix)
     application.include_router(rag.router, prefix=settings.api_prefix)
+    application.include_router(agents.router, prefix=settings.api_prefix)
     return application
 
 

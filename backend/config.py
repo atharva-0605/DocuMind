@@ -76,6 +76,10 @@ class Settings(BaseSettings):
     max_concurrent_rag: int = Field(default=2, ge=1, le=4)
     rag_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
 
+    # Stage 5 Agentic workflow bounded concurrency & session settings
+    max_concurrent_agents: int = Field(default=2, ge=1, le=4)
+    agent_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
+
     @field_validator("pii_model_dir", mode="before")
     @classmethod
     def _empty_pii_dir_to_none(cls, v: Any) -> Path | None:

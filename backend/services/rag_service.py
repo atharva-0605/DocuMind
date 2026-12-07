@@ -244,7 +244,22 @@ class RAGAPIService:
         self._retriever: RetrievalService | None = None
         self._qa_service: RAGQuestionAnsweringService | None = None
         self._cached_rag_key: tuple[Any, ...] | None = None
+        self._session_invalidated_callbacks: list[Callable[[str, str], None]] = []
         self.startup_error: str | None = None
+
+    def register_session_invalidation_callback(
+        self,
+        callback: Callable[[str, str], None],
+    ) -> None:
+        """Register callback invoked as callback(session_id, owner_id) when a dev session expires or is evicted."""
+        self._session_invalidated_callbacks.append(callback)
+
+    def _notify_session_invalidated(self, session_id: str, owner_id: str) -> None:
+        for cb in list(self._session_invalidated_callbacks):
+            try:
+                cb(session_id, owner_id)
+            except Exception:
+                pass
 
     def _effective_rag_settings(self) -> RAGSettings:
         return self._rag_settings_override or resolve_rag_settings()
@@ -332,21 +347,34 @@ class RAGAPIService:
             rag_cfg = self._effective_rag_settings()
             if rag_cfg.database_url is None:
                 return
-            _, idx, _, _ = self._ensure_rag_stack(rag_cfg)
-            deleted = idx.delete_owner_documents(owner_id=owner_id)
+            idx, _, _ = self._ensure_rag_stack(rag_cfg)
+            deleted = 0
+            while True:
+                batch = idx.list_documents(owner_id=owner_id, limit=100)
+                if not batch:
+                    break
+                removed_in_batch = 0
+                for doc in batch:
+                    if idx.delete_document(owner_id=owner_id, document_id=doc.document_id):
+                        deleted += 1
+                        removed_in_batch += 1
+                if removed_in_batch == 0:
+                    break
             if deleted > 0:
                 _logger.info("Purged %d orphaned RAG document(s) for expired dev session owner=%s", deleted, owner_id)
-        except Exception:
+        except Exception as exc:
             # Never crash session handling or shutdown if PostgreSQL is already stopped
-            pass
+            _logger.debug("Skipped owner RAG cleanup for owner=%s (%s)", owner_id, type(exc).__name__)
 
     def _prune_sessions(self, *, purge_db: bool = True) -> None:
         now = time.monotonic()
         expired_ids = [sid for sid, rec in self._sessions.items() if rec.expires_at_monotonic <= now]
         for sid in expired_ids:
             rec = self._sessions.pop(sid, None)
-            if rec is not None and purge_db:
-                self._best_effort_purge_owner(rec.owner_id)
+            if rec is not None:
+                self._notify_session_invalidated(sid, rec.owner_id)
+                if purge_db:
+                    self._best_effort_purge_owner(rec.owner_id)
 
         for rec in self._sessions.values():
             expired_preps = [
@@ -454,23 +482,26 @@ class RAGAPIService:
         )
         return http_code, payload
 
-    def create_session(
+    def create_shared_session(
         self,
         *,
-        body: RAGSessionCreateRequest | None,
+        ttl_seconds: float | None,
         api_request_id: str,
+        require_rag_enabled: bool = True,
     ) -> RAGSessionCreateResponse:
-        """Create a bounded local-dev session with server-generated owner_id and SHA-256 token digest."""
-        self._require_rag_enabled()
+        """Issue a shared local-dev session bound to server-generated owner_id and SHA-256 digest."""
+        if require_rag_enabled:
+            self._require_rag_enabled()
         self._prune_sessions(purge_db=True)
 
         while len(self._sessions) >= self.settings.max_rag_sessions:
-            _, evicted = self._sessions.popitem(last=False)
+            evicted_sid, evicted = self._sessions.popitem(last=False)
+            self._notify_session_invalidated(evicted_sid, evicted.owner_id)
             self._best_effort_purge_owner(evicted.owner_id)
 
         ttl = (
-            float(body.ttl_seconds)
-            if (body is not None and body.ttl_seconds is not None)
+            float(ttl_seconds)
+            if ttl_seconds is not None
             else float(self.settings.rag_session_ttl_seconds)
         )
         now = time.monotonic()
@@ -486,7 +517,7 @@ class RAGAPIService:
             expires_at_monotonic=now + ttl,
         )
         _logger.info(
-            "Created RAG dev session request_id=%s session_id=%s owner_id=%s ttl=%.1f",
+            "Created dev session request_id=%s session_id=%s owner_id=%s ttl=%.1f",
             api_request_id,
             session_id,
             owner_id,
@@ -499,6 +530,34 @@ class RAGAPIService:
             session_access_token=raw_token,
             expires_in_seconds=ttl,
             session_policy_note=_SESSION_POLICY_NOTE,
+        )
+
+    def authorize_shared_session(
+        self,
+        session_id: str | None,
+        session_token: str | None,
+    ) -> tuple[str, str, float]:
+        """Verify shared local-dev session headers and return (session_id, owner_id, remaining_ttl)."""
+        rec = self._authorize_session(session_id, session_token)
+        remaining = max(0.0, rec.expires_at_monotonic - time.monotonic())
+        return rec.session_id, rec.owner_id, remaining
+
+    def active_session_count(self, *, purge_db: bool = False) -> int:
+        """Prune expired sessions and return active shared local-dev session count."""
+        self._prune_sessions(purge_db=purge_db)
+        return len(self._sessions)
+
+    def create_session(
+        self,
+        *,
+        body: RAGSessionCreateRequest | None,
+        api_request_id: str,
+    ) -> RAGSessionCreateResponse:
+        """Create a bounded local-dev session with server-generated owner_id and SHA-256 token digest."""
+        return self.create_shared_session(
+            ttl_seconds=(body.ttl_seconds if body is not None else None),
+            api_request_id=api_request_id,
+            require_rag_enabled=True,
         )
 
     async def upload_and_index_document(
@@ -1137,7 +1196,9 @@ class RAGAPIService:
 
     def shutdown_cleanup(self) -> None:
         """Invalidate all local-dev sessions and perform best-effort purge of temporary owner rows."""
-        owners = [rec.owner_id for rec in self._sessions.values()]
+        sessions_snapshot = list(self._sessions.items())
         self._sessions.clear()
-        for owner in owners:
-            self._best_effort_purge_owner(owner)
+        for sid, rec in sessions_snapshot:
+            self._notify_session_invalidated(sid, rec.owner_id)
+        for _, rec in sessions_snapshot:
+            self._best_effort_purge_owner(rec.owner_id)
