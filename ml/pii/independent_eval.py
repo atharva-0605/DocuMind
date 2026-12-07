@@ -22,6 +22,7 @@ import pandas as pd
 import psutil
 import torch
 
+from ml.pii.acquire_data import _normalized_for_dedup
 from ml.pii.config import DEFAULT_PII_MAX_SEQ_LENGTH, DEFAULT_PII_STRIDE_TOKENS, PII_DATA_DIR, PII_MODELS_DIR
 from ml.pii.error_analysis import _recompute_win_tokens_with_confidence, assert_privacy_safe_payload
 from ml.pii.hybrid import HybridPIIConfig, predict_pii_hybrid
@@ -251,9 +252,11 @@ def run_independent_test_evaluation(
     actual_train_sha = sha256_file_stream(root_data / "processed/train.parquet")
     actual_val_sha = sha256_file_stream(root_data / "processed/validation.parquet")
     actual_frozen_sha = sha256_file_stream(root_data / "reports/frozen_test_manifest.json")
+    actual_validated_sha = sha256_file_stream(root_data / "interim/validated_records.parquet")
     assert actual_train_sha == pre_fp["train_parquet_sha256"]
     assert actual_val_sha == pre_fp["validation_parquet_sha256"]
     assert actual_frozen_sha == EXPECTED_PHASE22_HASHES["reports/frozen_test_manifest.json"]
+    assert actual_validated_sha == EXPECTED_PHASE22_HASHES["interim/validated_records.parquet"]
     stage1_active = json.loads((Path("models/active_model.json")).read_text(encoding="utf-8"))
 
     manifest = json.loads((root_data / "reports/frozen_test_manifest.json").read_text(encoding="utf-8"))
@@ -292,7 +295,7 @@ def run_independent_test_evaluation(
             raise ValueError(f"Document {did} missing from frozen_test_manifest.json")
         if str(row["split"]) != str(mrec["split"]) or str(row["text_sha256"]) != str(mrec["text_sha256"]):
             raise ValueError(f"Frozen manifest mismatch for {did}")
-        if _sha256_text(str(row["text"])) != str(mrec["text_sha256"]):
+        if _sha256_text(_normalized_for_dedup(str(row["text"]))) != str(mrec["text_sha256"]):
             raise ValueError(f"Text hash mismatch for {did}")
         docs.append(
             {
