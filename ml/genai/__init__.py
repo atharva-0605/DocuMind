@@ -62,10 +62,12 @@ from ml.genai.validator import (
 from ml.genai.workflow import (
     DocumentAnalysisResponse,
     DocumentAnalysisService,
+    InvalidWorkflowTransitionError,
     WorkflowPIIMaskingResult,
     WorkflowPrivacyReviewStatus,
     WorkflowProcessingTimes,
     WorkflowSemanticClassification,
+    WorkflowSessionExpiredError,
     WorkflowStage1Classification,
     WorkflowState,
 )
@@ -96,6 +98,7 @@ __all__ = [
     "GenAISettings",
     "InvoiceExtraction",
     "InvoiceLineItem",
+    "InvalidWorkflowTransitionError",
     "LetterExtraction",
     "PreparedExternalText",
     "PreparedSummaryPayload",
@@ -114,6 +117,7 @@ __all__ = [
     "WorkflowPrivacyReviewStatus",
     "WorkflowProcessingTimes",
     "WorkflowSemanticClassification",
+    "WorkflowSessionExpiredError",
     "WorkflowStage1Classification",
     "WorkflowState",
     "authorize_external_payload",

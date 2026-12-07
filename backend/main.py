@@ -18,8 +18,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.config import Settings, get_settings
-from backend.routes import classification, documents, health, model, pii
+from backend.routes import analysis, classification, documents, health, model, pii
 from backend.schemas import ErrorResponse
+from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
 from backend.utils.exceptions import APIError
@@ -46,7 +47,10 @@ class RequestContextAndBodyLimitMiddleware:
         self._no_store_prefixes = (
             f"{prefix}/pii",
             f"{prefix}/documents/process",
+            f"{prefix}/genai",
+            f"{prefix}/analysis",
         )
+        self._analysis_prefix = f"{prefix}/analysis/"
         self._route_limits: dict[str, int] = {
             f"{prefix}/classify": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/classify/batch": (
@@ -56,7 +60,19 @@ class RequestContextAndBodyLimitMiddleware:
             f"{prefix}/pii/detect": settings.max_text_request_bytes,
             f"{prefix}/pii/mask": settings.max_text_request_bytes,
             f"{prefix}/documents/process": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
+            f"{prefix}/analysis/start": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
         }
+
+    def _resolve_body_limit(self, method: str, path: str) -> int | None:
+        if method != "POST":
+            return None
+        if path in self._route_limits:
+            return self._route_limits[path]
+        if path.startswith(self._analysis_prefix) and (
+            path.endswith("/authorize") or path.endswith("/confirm-classification")
+        ):
+            return self.settings.max_text_request_bytes
+        return None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -71,7 +87,7 @@ class RequestContextAndBodyLimitMiddleware:
 
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", ""))
-        body_limit = self._route_limits.get(path) if method == "POST" else None
+        body_limit = self._resolve_body_limit(method, path)
 
         if body_limit is not None:
             for k, v in scope.get("headers", []):
@@ -170,6 +186,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         application.state.settings = settings
         application.state.ocr_semaphore = asyncio.Semaphore(settings.max_concurrent_ocr)
         application.state.pii_semaphore = asyncio.Semaphore(settings.max_concurrent_pii)
+        application.state.genai_semaphore = asyncio.Semaphore(settings.max_concurrent_genai)
         workers: set[asyncio.Task[Any]] = set()
         application.state.active_workers = workers
 
@@ -180,6 +197,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         pii_svc = PIIService(settings)
         pii_svc.load_pii_model()
         application.state.pii_service = pii_svc
+
+        genai_wf_svc = GenAIWorkflowService(
+            settings,
+            model_service=svc,
+            pii_service=pii_svc,
+        )
+        application.state.genai_workflow_service = genai_wf_svc
 
         startup_ms = (time.perf_counter() - t0) * 1000.0
         application.state.startup_time_ms = round(startup_ms, 2)
@@ -198,16 +222,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             yield
         finally:
             pending = list(workers)
+            for task in pending:
+                if not task.done():
+                    task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            genai_wf_svc.shutdown_cleanup()
 
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
         description=(
             "Local DocuSafe AI API combining Stage 1 classical ML document classification (PDF, PNG, JPG, JPEG, TIFF "
-            "across Invoice, Receipt, Resume, Letter, Form with Unknown rejection) and Stage 2 DistilBERT + hybrid PII "
-            "detection and text-level masking (entity_replacement, partial_masking, complete_redaction). Non-production local build."
+            "across Invoice, Receipt, Resume, Letter, Form with Unknown rejection), Stage 2 DistilBERT + hybrid PII "
+            "detection and text-level masking, and Stage 3 resumable GenAI analysis with mandatory two-checkpoint privacy "
+            "authorization (GET /genai/ready, POST /analysis/start -> /review -> /authorize -> /confirm-classification -> "
+            "DELETE /analysis/{workflow_id}). Non-production local build."
         ),
         docs_url="/docs",
         redoc_url="/redoc",
@@ -224,7 +254,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=safe_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -268,6 +298,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     application.include_router(classification.router, prefix=settings.api_prefix)
     application.include_router(pii.router, prefix=settings.api_prefix)
     application.include_router(documents.router, prefix=settings.api_prefix)
+    application.include_router(analysis.genai_router, prefix=settings.api_prefix)
+    application.include_router(analysis.analysis_router, prefix=settings.api_prefix)
     return application
 
 

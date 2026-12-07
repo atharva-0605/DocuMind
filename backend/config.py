@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     max_concurrent_pii: int = Field(default=1, ge=1, le=4)
     pii_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
 
+    # Stage 3 GenAI transient workflow session & bounded concurrency settings
+    max_analysis_sessions: int = Field(default=16, ge=1, le=32)
+    analysis_session_ttl_seconds: float = Field(default=900.0, gt=0.0, le=3600.0)
+    max_concurrent_genai: int = Field(default=2, ge=1, le=4)
+    genai_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
+
     @field_validator("pii_model_dir", mode="before")
     @classmethod
     def _empty_pii_dir_to_none(cls, v: Any) -> Path | None:

@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import tempfile
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
@@ -44,8 +44,9 @@ from ml.genai.privacy import (
     PrivacyAuthorizationError,
     authorize_external_payload,
     compute_payload_sha256,
-    verify_transmission_authorization,
     prepare_text_for_external_genai,
+    sanitize_external_references,
+    verify_transmission_authorization,
 )
 from ml.genai.summarizer import (
     DocumentSummaryResponse,
@@ -68,6 +69,15 @@ from ml.rejection import load_verified_predictor, predict_documents
 _logger = logging.getLogger("docusafe.genai.workflow")
 
 SUPPORTED_DOCUMENT_TYPES: frozenset[str] = frozenset(DOCUMENT_CLASSES)
+DEFAULT_SESSION_TTL_SECONDS = 900.0
+
+
+class WorkflowSessionExpiredError(KeyError):
+    """Raised when a transient workflow session exists no longer because its TTL elapsed."""
+
+
+class InvalidWorkflowTransitionError(ValueError):
+    """Raised when a workflow action is attempted from an incompatible state."""
 
 WorkflowStatusLiteral = Literal[
     "awaiting_privacy_review",
@@ -236,6 +246,8 @@ class WorkflowState:
     warnings: list[str] = field(default_factory=list)
     times: WorkflowProcessingTimes = field(default_factory=WorkflowProcessingTimes)
     caller_redactions: tuple[str, ...] = ()
+    created_at_monotonic: float = field(default_factory=time.monotonic)
+    expires_at_monotonic: float = field(default_factory=lambda: time.monotonic() + DEFAULT_SESSION_TTL_SECONDS)
 
 
 def _append_unique(target: list[str], items: Sequence[str]) -> None:
@@ -286,15 +298,20 @@ class DocumentAnalysisService:
         pii_bundle: CachedPIIBundle | None = None,
         genai_client: GeminiStructuredClient | None = None,
         settings: Settings | None = None,
-        max_transient_sessions: int = 16,
+        max_transient_sessions: int | None = None,
+        session_ttl_seconds: float | None = None,
     ) -> None:
         disable_external_tracing_env()
         self.settings = settings or Settings()
         self._stage1_bundle = stage1_bundle
         self._pii_bundle = pii_bundle
         self._genai_client = genai_client
-        self._max_transient_sessions = max(1, int(max_transient_sessions))
+        cap = max_transient_sessions if max_transient_sessions is not None else self.settings.max_analysis_sessions
+        ttl = session_ttl_seconds if session_ttl_seconds is not None else self.settings.analysis_session_ttl_seconds
+        self._max_transient_sessions = max(1, min(int(cap), 32))
+        self._session_ttl_seconds = max(0.01, float(ttl))
         self._sessions: OrderedDict[str, WorkflowState] = OrderedDict()
+        self._expired_ids: OrderedDict[str, None] = OrderedDict()
         self._validator = DocumentValidationService()
 
     def _get_stage1_bundle(self) -> dict[str, Any]:
@@ -319,7 +336,28 @@ class DocumentAnalysisService:
             return GeminiStructuredClient()
         return self._genai_client
 
+    def _mark_expired(self, sid: str) -> None:
+        self._expired_ids[sid] = None
+        while len(self._expired_ids) > 64:
+            self._expired_ids.popitem(last=False)
+
+    def prune_expired_sessions(self) -> int:
+        """Evict all expired transient workflow sessions and return count removed."""
+        now = time.monotonic()
+        expired_ids = [k for k, st in self._sessions.items() if st.expires_at_monotonic <= now]
+        for k in expired_ids:
+            self._sessions.pop(k, None)
+            self._mark_expired(k)
+        return len(expired_ids)
+
+    @property
+    def active_session_count(self) -> int:
+        """Return count of live non-expired transient sessions."""
+        self.prune_expired_sessions()
+        return len(self._sessions)
+
     def _store_session(self, state: WorkflowState) -> None:
+        self.prune_expired_sessions()
         if state.request_id in self._sessions:
             self._sessions.move_to_end(state.request_id)
         self._sessions[state.request_id] = state
@@ -328,15 +366,38 @@ class DocumentAnalysisService:
 
     def _resolve_state(self, state_or_id: WorkflowState | str) -> WorkflowState:
         if isinstance(state_or_id, WorkflowState):
+            if state_or_id.expires_at_monotonic <= time.monotonic():
+                self._sessions.pop(state_or_id.request_id, None)
+                self._mark_expired(state_or_id.request_id)
+                raise WorkflowSessionExpiredError(
+                    f"Transient workflow session {state_or_id.request_id!r} has expired."
+                )
             return state_or_id
-        st = self._sessions.get(str(state_or_id))
+        sid = str(state_or_id)
+        st = self._sessions.get(sid)
         if st is None:
-            raise KeyError(f"Transient workflow session {state_or_id!r} not found or already evicted.")
+            if sid in self._expired_ids:
+                raise WorkflowSessionExpiredError(f"Transient workflow session {sid!r} has expired.")
+            raise KeyError(f"Transient workflow session {sid!r} not found or already evicted.")
+        if st.expires_at_monotonic <= time.monotonic():
+            self._sessions.pop(sid, None)
+            self._mark_expired(sid)
+            raise WorkflowSessionExpiredError(f"Transient workflow session {sid!r} has expired.")
         return st
 
-    def discard_session(self, request_id: str) -> None:
-        """Drop transient workflow state from memory."""
-        self._sessions.pop(str(request_id), None)
+    def discard_session(self, request_id: str) -> bool:
+        """Drop transient workflow state from memory, returning True if it existed."""
+        self.prune_expired_sessions()
+        sid = str(request_id)
+        self._expired_ids.pop(sid, None)
+        return self._sessions.pop(sid, None) is not None
+
+    def discard_all_sessions(self) -> int:
+        """Release all transient workflow sessions on shutdown or cleanup."""
+        cnt = len(self._sessions)
+        self._sessions.clear()
+        self._expired_ids.clear()
+        return cnt
 
     def get_review_payload(self, state_or_id: WorkflowState | str, *, checkpoint: Literal["A", "B"] = "A") -> str:
         """Return only the sanitized Checkpoint A or Checkpoint B text awaiting reviewer sign-off."""
@@ -480,6 +541,11 @@ class DocumentAnalysisService:
             production_approved=False,
         )
 
+    def get_session_expires_in_seconds(self, state_or_id: WorkflowState | str) -> float:
+        """Return remaining TTL in seconds for an active workflow session."""
+        state = self._resolve_state(state_or_id)
+        return max(0.0, round(state.expires_at_monotonic - time.monotonic(), 2))
+
     def start_analysis(
         self,
         raw_text: str | None = None,
@@ -487,6 +553,9 @@ class DocumentAnalysisService:
         file_path: Path | str | None = None,
         file_bytes: bytes | None = None,
         filename: str | None = None,
+        precomputed_cleaned_text: str | None = None,
+        extraction_quality_flags: Sequence[str] | None = None,
+        extraction_time_ms: float | None = None,
         masking_mode: MaskingMode = "entity_replacement",
         mask_dates: bool = False,
         mask_institution_names: bool = False,
@@ -495,18 +564,30 @@ class DocumentAnalysisService:
         skip_stage2_model: bool = False,
     ) -> DocumentAnalysisResponse:
         """Execute Steps 1-4 locally (Extraction, Stage 1, Stage 2, Privacy Prep) and pause at Checkpoint A."""
-        req_id = f"wf_{uuid.uuid4().hex[:12]}"
-        state = WorkflowState(request_id=req_id, caller_redactions=tuple(caller_redactions or ()))
-
-        # Step 1: Document ingestion / text extraction
-        t_ext0 = time.perf_counter()
-        raw_doc_text, cleaned_doc_text, quality_flags = self._extract_input_text(
-            raw_text=raw_text,
-            file_path=file_path,
-            file_bytes=file_bytes,
-            filename=filename,
+        req_id = f"wf_{secrets.token_urlsafe(24)}"
+        now_mono = time.monotonic()
+        state = WorkflowState(
+            request_id=req_id,
+            caller_redactions=tuple(caller_redactions or ()),
+            created_at_monotonic=now_mono,
+            expires_at_monotonic=now_mono + self._session_ttl_seconds,
         )
-        state.times.extraction_ms = round((time.perf_counter() - t_ext0) * 1000.0, 3)
+
+        # Step 1: Document ingestion / text extraction (reuse pre-extracted backend text if supplied)
+        t_ext0 = time.perf_counter()
+        if raw_text is not None and precomputed_cleaned_text is not None:
+            raw_doc_text = raw_text
+            cleaned_doc_text = precomputed_cleaned_text
+            quality_flags = list(extraction_quality_flags or ())
+            state.times.extraction_ms = round(float(extraction_time_ms or 0.0), 3)
+        else:
+            raw_doc_text, cleaned_doc_text, quality_flags = self._extract_input_text(
+                raw_text=raw_text,
+                file_path=file_path,
+                file_bytes=file_bytes,
+                filename=filename,
+            )
+            state.times.extraction_ms = round((time.perf_counter() - t_ext0) * 1000.0, 3)
         state.completed_steps.append("document_ingestion")
         _append_unique(state.warnings, [f"extraction_flag:{flag}" for flag in quality_flags])
 
@@ -691,6 +772,106 @@ class DocumentAnalysisService:
         self._store_session(state)
         return self._build_response(state)
 
+    def apply_additional_redactions(
+        self,
+        state_or_id: WorkflowState | str,
+        *,
+        caller_redactions: Sequence[str],
+    ) -> tuple[DocumentAnalysisResponse, bool]:
+        """Apply caller literal redactions to the active checkpoint payload; require fresh review if changed."""
+        state = self._resolve_state(state_or_id)
+        cleaned_reds = tuple(str(r) for r in caller_redactions if str(r).strip())
+        if not cleaned_reds:
+            return self._build_response(state), False
+
+        if state.workflow_status == "awaiting_privacy_review":
+            if state.prepared_external is None:
+                raise InvalidWorkflowTransitionError("Checkpoint A sanitized payload is not prepared.")
+            updated_text, _, new_caller_hits = sanitize_external_references(
+                state.prepared_external.sanitized_text,
+                mask_dates=False,
+                mask_institution_names=False,
+                caller_redactions=cleaned_reds,
+            )
+            new_sha = compute_payload_sha256(updated_text)
+            if new_sha == state.prepared_external.payload_sha256:
+                return self._build_response(state), False
+
+            state.caller_redactions = tuple(dict.fromkeys([*state.caller_redactions, *cleaned_reds]))
+            state.prepared_external = replace(
+                state.prepared_external,
+                sanitized_text=updated_text,
+                payload_sha256=new_sha,
+                caller_masked_count=state.prepared_external.caller_masked_count + new_caller_hits,
+            )
+            state.checkpoint_a_auth = None
+            state.authorized_base_text = None
+            _append_unique(
+                state.warnings,
+                ["Additional caller redactions altered Checkpoint A payload; fresh review and authorization required."],
+            )
+            self._store_session(state)
+            return self._build_response(state), True
+
+        if state.workflow_status == "awaiting_summary_authorization":
+            if state.prepared_summary is None:
+                raise InvalidWorkflowTransitionError("Checkpoint B summary payload is not prepared.")
+            updated_sum, _, _ = sanitize_external_references(
+                state.prepared_summary.combined_payload_text,
+                mask_dates=False,
+                mask_institution_names=False,
+                caller_redactions=cleaned_reds,
+            )
+            new_sha = compute_payload_sha256(updated_sum)
+            if new_sha == state.prepared_summary.payload_sha256:
+                return self._build_response(state), False
+
+            state.caller_redactions = tuple(dict.fromkeys([*state.caller_redactions, *cleaned_reds]))
+            state.prepared_summary = state.prepared_summary.model_copy(
+                update={
+                    "combined_payload_text": updated_sum,
+                    "payload_sha256": new_sha,
+                }
+            )
+            state.checkpoint_b_auth = None
+            _append_unique(
+                state.warnings,
+                ["Additional caller redactions altered Checkpoint B summary payload; fresh review and authorization required."],
+            )
+            self._store_session(state)
+            return self._build_response(state), True
+
+        raise InvalidWorkflowTransitionError(
+            f"Additional redactions cannot be applied while workflow_status={state.workflow_status!r}."
+        )
+
+    def decline_privacy_authorization(
+        self,
+        state_or_id: WorkflowState | str,
+        *,
+        reason: str = "Checkpoint A base-document authorization rejected by reviewer; no data sent to Gemini.",
+    ) -> DocumentAnalysisResponse:
+        """Preserve local Stage 1 & Stage 2 results cleanly when Checkpoint A authorization is rejected."""
+        state = self._resolve_state(state_or_id)
+        if state.workflow_status != "awaiting_privacy_review":
+            raise InvalidWorkflowTransitionError(
+                f"Cannot reject Checkpoint A while workflow_status={state.workflow_status!r}."
+            )
+        state.checkpoint_a_auth = ExternalTransmissionAuthorization(
+            authorized=False,
+            payload_sha256=state.prepared_external.payload_sha256 if state.prepared_external else "",
+            reviewed_text="",
+            reviewer_confirmed=False,
+            warnings_acknowledged=False,
+        )
+        state.authorized_base_text = None
+        state.workflow_status = "partial_success"
+        state.current_step = "finished"
+        state.pending_actions = []
+        _append_unique(state.warnings, [reason])
+        self._store_session(state)
+        return self._build_response(state)
+
     def resume_after_privacy_authorization(
         self,
         state_or_id: WorkflowState | str,
@@ -705,6 +886,10 @@ class DocumentAnalysisService:
     ) -> DocumentAnalysisResponse:
         """Verify Checkpoint A authorization, resolve category (with bypass/fallback), extract & validate."""
         state = self._resolve_state(state_or_id)
+        if state.workflow_status != "awaiting_privacy_review":
+            raise InvalidWorkflowTransitionError(
+                f"Checkpoint A resume is invalid while workflow_status={state.workflow_status!r}."
+            )
         if state.prepared_external is None or state.stage1_raw is None:
             raise ValueError("Workflow state missing Checkpoint A preparation or Stage 1 results.")
 
@@ -821,6 +1006,10 @@ class DocumentAnalysisService:
     ) -> DocumentAnalysisResponse:
         """Confirm Gemini semantic suggestion or supply explicit category without re-running local ML/fallback."""
         state = self._resolve_state(state_or_id)
+        if state.workflow_status != "awaiting_classification_confirmation":
+            raise InvalidWorkflowTransitionError(
+                f"Classification confirmation is invalid while workflow_status={state.workflow_status!r}."
+            )
         if state.checkpoint_a_auth is None or not state.checkpoint_a_auth.authorized:
             raise PrivacyAuthorizationError("Checkpoint A must be authorized before confirming classification.")
 
@@ -873,6 +1062,10 @@ class DocumentAnalysisService:
     ) -> DocumentAnalysisResponse:
         """Verify fresh Checkpoint B authorization bound to derived summary SHA-256 and run summarization."""
         state = self._resolve_state(state_or_id)
+        if state.workflow_status != "awaiting_summary_authorization":
+            raise InvalidWorkflowTransitionError(
+                f"Checkpoint B summary resume is invalid while workflow_status={state.workflow_status!r}."
+            )
         if state.prepared_summary is None or state.validation_result is None:
             raise ValueError("Cannot summarize before structured extraction and validation complete.")
 
@@ -941,6 +1134,10 @@ class DocumentAnalysisService:
     ) -> DocumentAnalysisResponse:
         """Preserve extraction and deterministic validation cleanly when Checkpoint B is denied."""
         state = self._resolve_state(state_or_id)
+        if state.workflow_status != "awaiting_summary_authorization":
+            raise InvalidWorkflowTransitionError(
+                f"Cannot decline Checkpoint B while workflow_status={state.workflow_status!r}."
+            )
         if state.validation_result is None or state.structured_extraction is None:
             raise ValueError("Extraction and validation must exist before declining summary authorization.")
 

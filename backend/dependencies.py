@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import Request
 
 from backend.config import Settings, get_settings
+from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
 
@@ -64,6 +65,28 @@ def get_active_workers(request: Request) -> set[asyncio.Task[Any]]:
         workers = set()
         request.app.state.active_workers = workers
     return workers
+
+
+def get_genai_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return bounded Stage 3 GenAI execution concurrency semaphore stored on app.state."""
+    sem: asyncio.Semaphore | None = getattr(request.app.state, "genai_semaphore", None)
+    if sem is None:  # pragma: no cover - defensive fallback
+        sem = asyncio.Semaphore(get_app_settings(request).max_concurrent_genai)
+        request.app.state.genai_semaphore = sem
+    return sem
+
+
+def get_genai_workflow_service(request: Request) -> GenAIWorkflowService:
+    """Return singleton Stage 3 GenAIWorkflowService initialized during FastAPI lifespan."""
+    svc: GenAIWorkflowService | None = getattr(request.app.state, "genai_workflow_service", None)
+    if svc is None:  # pragma: no cover - defensive fallback
+        svc = GenAIWorkflowService(
+            get_app_settings(request),
+            model_service=get_model_service(request),
+            pii_service=get_pii_service(request),
+        )
+        request.app.state.genai_workflow_service = svc
+    return svc
 
 
 def get_request_id(request: Request) -> str:

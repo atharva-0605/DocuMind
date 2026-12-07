@@ -389,3 +389,144 @@ class DocumentProcessResponse(BaseModel):
     processing_time_ms: float = Field(ge=0.0)
     classification_time_ms: float = Field(ge=0.0)
     pii_processing_time_ms: float = Field(ge=0.0)
+
+
+# --- Stage 3: GenAI Resumable Document Analysis API Schemas ---
+
+Stage3SupportedCategoryLiteral = Literal["Invoice", "Receipt", "Resume", "Letter", "Form"]
+Stage3ConfirmCategoryLiteral = Literal["Invoice", "Receipt", "Resume", "Letter", "Form", "Unknown"]
+PrivacyCheckpointLiteral = Literal["checkpoint_a", "checkpoint_b"]
+PermittedOperationLiteral = Literal["semantic_fallback_or_extraction", "summarization"]
+
+PRIVACY_REVIEW_DISCLAIMER = (
+    "Automated PII masking and human review do NOT guarantee complete anonymization; "
+    "verify that no unintended personal identifiers or sensitive references remain before authorizing external Gemini transmission."
+)
+
+
+class GenAIReadyResponse(BaseModel):
+    """Sanitized readiness report for Stage 3 GenAI + resumable document analysis endpoints."""
+
+    genai_enabled: bool
+    api_key_configured: bool
+    configured_model: str
+    workflow_service_ready: bool
+    supported_document_categories: list[str]
+    external_tracing_enabled: Literal[False] = False
+    active_sessions: int = Field(ge=0)
+    max_sessions: int = Field(ge=1)
+    session_ttl_seconds: float = Field(gt=0.0)
+    production_approved: Literal[False] = False
+    reason: str | None = None
+
+
+class WorkflowReviewPayloadResponse(BaseModel):
+    """Exact sanitized payload awaiting caller inspection at the current privacy checkpoint."""
+
+    request_id: str
+    workflow_id: str
+    checkpoint: PrivacyCheckpointLiteral
+    permitted_operation: PermittedOperationLiteral
+    payload_sha256: str
+    proposed_outbound_payload: str
+    blocking_privacy_concerns: list[str] = Field(default_factory=list)
+    privacy_warnings: list[str] = Field(default_factory=list)
+    unresolved_fields: list[str] = Field(default_factory=list)
+    review_required: Literal[True] = True
+    anonymization_disclaimer: str = PRIVACY_REVIEW_DISCLAIMER
+
+
+class AuthorizeWorkflowRequest(BaseModel):
+    """Explicit server-verified privacy checkpoint authorization or redaction request."""
+
+    approved: bool = Field(
+        default=True,
+        description="True authorizes transmission after exact hash verification; False rejects transmission.",
+    )
+    expected_payload_sha256: str = Field(
+        ...,
+        min_length=64,
+        max_length=64,
+        description="Exact 64-char SHA-256 fingerprint returned by GET /analysis/{workflow_id}/review.",
+    )
+    checkpoint: PrivacyCheckpointLiteral | None = Field(
+        default=None,
+        description="Optional assertion of checkpoint ('checkpoint_a' or 'checkpoint_b').",
+    )
+    expected_operation: PermittedOperationLiteral | None = Field(
+        default=None,
+        description="Optional assertion of permitted external operation.",
+    )
+    additional_redactions: list[str] = Field(
+        default_factory=list,
+        max_length=32,
+        description="Optional literal sensitive substrings to mask; altering the payload requires fresh /review and /authorize.",
+    )
+    manual_document_type: Stage3SupportedCategoryLiteral | None = Field(
+        default=None,
+        description="Optional explicit supported category override during Checkpoint A authorization.",
+    )
+    confirm_semantic_suggestion: bool = Field(
+        default=False,
+        description="If true during Checkpoint A, auto-proceeds if Gemini fallback returns a supported suggestion (else pauses at classification_confirmation).",
+    )
+
+
+class ConfirmClassificationRequest(BaseModel):
+    """Explicit confirmation or manual override after Gemini semantic classification suggestion."""
+
+    confirm_suggested_label: bool = Field(
+        default=True,
+        description="True confirms the suggested Gemini label; False retains Unknown cleanly.",
+    )
+    manual_document_type: Stage3ConfirmCategoryLiteral | None = Field(
+        default=None,
+        description="Optional explicit supported document category (or 'Unknown') overriding Gemini suggestion.",
+    )
+
+
+class WorkflowStatusResponse(BaseModel):
+    """Unified, privacy-safe HTTP representation of the Stage 3 resumable document analysis workflow."""
+
+    api_request_id: str
+    workflow_id: str
+    workflow_status: str
+    current_step: str
+    fresh_review_required: bool = False
+    original_classification: dict[str, Any] | None = None
+    semantic_classification: dict[str, Any] | None = None
+    selected_document_type: str
+    classification_source: str
+    pii_masking_result: dict[str, Any] | None = None
+    privacy_review_status: dict[str, Any] | None = None
+    structured_extraction: dict[str, Any] | None = None
+    validation_result: dict[str, Any] | None = None
+    document_summary: dict[str, Any] | None = None
+    completed_steps: list[str] = Field(default_factory=list)
+    pending_actions: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    processing_times: dict[str, float] = Field(default_factory=dict)
+    expires_in_seconds: float | None = None
+    anonymization_disclaimer: str = PRIVACY_REVIEW_DISCLAIMER
+    manual_review_required: Literal[True] = True
+    production_approved: Literal[False] = False
+
+
+class WorkflowStartResponse(WorkflowStatusResponse):
+    """Initial workflow response returning the scoped access token once alongside Checkpoint A state."""
+
+    workflow_access_token: str = Field(
+        ...,
+        description="Scoped bearer/header token required as X-Workflow-Token for subsequent workflow requests.",
+    )
+
+
+class WorkflowDeleteResponse(BaseModel):
+    """Confirmation of transient workflow cancellation and memory cleanup."""
+
+    request_id: str
+    workflow_id: str
+    deleted: bool
+    external_transmission_recallable: Literal[False] = False
+    message: str
+    production_approved: Literal[False] = False
