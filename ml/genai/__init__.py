@@ -1,4 +1,4 @@
-"""Stage 3 Generative AI (Gemini + LangChain) privacy preparation and semantic fallback."""
+"""Stage 3 Generative AI (Gemini + LangChain) privacy preparation, fallback, and extraction."""
 
 from ml.genai.classifier import (
     CANONICAL_SEMANTIC_LABELS,
@@ -20,6 +20,7 @@ from ml.genai.config import (
     disable_external_tracing_env,
     resolve_genai_settings,
 )
+from ml.genai.extractor import DocumentExtractionResponse, DocumentExtractionService
 from ml.genai.privacy import (
     ExternalTransmissionAuthorization,
     PreparedExternalText,
@@ -30,21 +31,51 @@ from ml.genai.privacy import (
     sanitize_external_references,
     verify_transmission_authorization,
 )
+from ml.genai.schemas import (
+    EXTRACTION_SCHEMA_BY_CLASS,
+    EvidenceQuote,
+    FormExtraction,
+    FormFieldItem,
+    InvoiceExtraction,
+    InvoiceLineItem,
+    LetterExtraction,
+    ReceiptExtraction,
+    ReceiptLineItem,
+    ResumeEducationItem,
+    ResumeExperienceItem,
+    ResumeExtraction,
+    ResumeProjectItem,
+)
 
 __all__ = [
     "CANONICAL_SEMANTIC_LABELS",
     "DEFAULT_GEMINI_MODEL",
     "DEFAULT_GENAI_TIMEOUT_SECONDS",
+    "DocumentExtractionResponse",
+    "DocumentExtractionService",
+    "EXTRACTION_SCHEMA_BY_CLASS",
+    "EvidenceQuote",
     "ExternalTransmissionAuthorization",
+    "FormExtraction",
+    "FormFieldItem",
     "GeminiInvocationError",
     "GeminiSemanticOutput",
     "GeminiStructuredClient",
     "GenAIConfigurationError",
     "GenAIDisabledError",
     "GenAISettings",
+    "InvoiceExtraction",
+    "InvoiceLineItem",
+    "LetterExtraction",
     "PreparedExternalText",
     "PrivacyAuthorizationError",
     "PrivacyPreparationError",
+    "ReceiptExtraction",
+    "ReceiptLineItem",
+    "ResumeEducationItem",
+    "ResumeExperienceItem",
+    "ResumeExtraction",
+    "ResumeProjectItem",
     "SemanticClassificationService",
     "SemanticFallbackResult",
     "authorize_external_payload",
