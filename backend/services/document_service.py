@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -116,13 +116,14 @@ def _run_tesseract_cancellable(
 
 @dataclass(frozen=True)
 class ExtractedDocument:
-    """Cleaned text and metadata returned from a validated document upload."""
+    """Cleaned Stage 1 text, raw Stage 2 text, and metadata from a validated document upload."""
 
     filename: str
     file_format: str
     cleaned_text: str
     extraction_method: str
     page_count: int
+    raw_text: str = field(default="", repr=False)
 
 
 def _extract_from_temp_file_sync(
@@ -331,6 +332,7 @@ def _extract_from_temp_file_sync(
         cleaned_text=cleaned,
         extraction_method=extraction_method,
         page_count=page_count,
+        raw_text=combined,
     )
 
 

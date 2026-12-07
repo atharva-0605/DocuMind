@@ -154,24 +154,53 @@ Organizations and individuals routinely handle mixed document types (invoices, r
   - **Phase 2.4 (`PARTIAL GO` — Colab GPU Training & Local Model Import Verified):** Executed full 16-cell FP32 DistilBERT fine-tuning on Colab `Tesla T4` (`19,943` train / `3,464` val docs, `2` epochs, `lr=5e-5`, `seed=42`, `3,398` steps), imported the verified `24`-entry artifact archive ([import_model.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/import_model.py)) into untracked `models/pii/full/best_model/` (`248.75 MiB`, SHA-256 `a350ac38...`), and synchronized [DocuSafe_PII_Training.ipynb](file:///c:/Users/DELL/Desktop/RAG%20Project/notebooks/DocuSafe_PII_Training.ipynb) (`RUN_FULL_TRAINING = False`, `8297dba` preserved prior). On `3,464` validation docs, selected **`full`** achieved **`0.925892` (`92.59%`) exact micro-F1**, **`0.909782` macro-F1**, **`0.909253` precision**, **`0.943152` recall**, and **`0.953508` partial-span F1** (`11/14` targets passed vs. baseline `0.410897` micro-F1 and representative `0.901848`; `6.89%` reliable negative FPR; offline CPU reload `53.89 ms` warm median, `845.52 MiB` RSS; `87/87` automated tests passing). Known `PARTIAL GO` limitations: `PERSON` (`93.36%`), `EMAIL` (`94.57%`), and `PASSPORT` (`76.25%`) recall below targets, weaker `gretel_finance` (`0.8166`) and multi-window (`0.8570`) F1, skipped standalone positive-entity diagnostic (`72.16%` 1k/200 check run instead), and `6,214`-doc frozen test set untouched. See [docs/stage2_phase_2_4_closure.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_phase_2_4_closure.md), [docs/pii_training.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_training.md), and [docs/pii_colab_training_guide.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_colab_training_guide.md).
   - **Phase 2.5 (`PARTIAL GO` — `hybrid_default` Evaluated Across All `6,214` Frozen Held-Out Test Documents):** Completed error analysis ([docs/stage2_phase_2_5_1_error_analysis.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_phase_2_5_1_error_analysis.md)), selective hybrid + Indian PII implementation ([hybrid.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/hybrid.py), [docs/stage2_phase_2_5_2_improvements.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_phase_2_5_2_improvements.md)), and pre-registered single-pass CPU evaluation ([independent_eval.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/independent_eval.py), [docs/stage2_phase_2_5_closure.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_phase_2_5_closure.md)). Across `6,214` test docs (`7,883` windows, `21,873` gold entities, `1.39 ms/doc` hybrid overhead), **`hybrid_default`** outperformed `original_distilbert` on all 4 criteria & partitions (`81.05% -> 81.25%` combined micro-F1; `test_in_domain=93.35%`, `test_template_heldout=80.85%`, `test_source_heldout=59.21%` exact / `83.89%` partial, `test_indian_stress=34.35%` canonical + `100.00%` `UPI_ID` F1 `31/31`, `EMAIL 93.69% -> 95.50%`, `CREDIT_CARD 80.80% -> 81.78%`, `6.52%` reliable negative FPR unchanged). Remaining `PARTIAL GO` limits: synthetic data only, cross-domain/Hinglish degradation, non-Verhoeff synthetic Aadhaar (`2.47%` recall) / un-cued PAN (`12.90%` recall), and unmeasured OCR noise.
   - **Phase 2.6 (`GO` — Text-Level PII Masking & Redaction Service Ready):** Implemented [`ml/pii/masking.py`](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/masking.py) (`PIIMaskingService`, `mask_sensitive_text`, `get_cached_pii_model`) wrapping `hybrid_default` and `predict_pii_neural` fallback across `entity_replacement`, `partial_masking`, and `complete_redaction` modes for all 9 canonical categories + `AADHAAR`/`PAN`/`UPI_ID`, with selective category filtering, deterministic overlap merging, uncertain-span default masking, `reviewed_spans` corrections, and privacy-safe metadata (`assert_privacy_safe_payload`). Verified in [tests/test_stage2_pii_masking.py](file:///c:/Users/DELL/Desktop/RAG%20Project/tests/test_stage2_pii_masking.py) and local synthetic CPU smoke runs (`85.2–140.2 ms/doc`; [docs/stage2_phase_2_6_masking.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_phase_2_6_masking.md)). Text-level redaction only (no binary PDF/image scrubbing).
-  - Stage 2 **Phase 2.7** (FastAPI integration), Stage 3 (Gemini extraction), Stage 4 (RAG), and Stage 5 (LangGraph) remain pending (`production_approved = false`, Stage 1 `v2` unchanged).
+  - **Phase 2.7 & Stage 2 Closure (`PARTIAL GO` — FastAPI Integration Complete):** Integrated Stage 2 DistilBERT + `hybrid_default` into the local single-worker FastAPI backend ([backend/routes/pii.py](file:///c:/Users/DELL/Desktop/RAG%20Project/backend/routes/pii.py), [backend/routes/documents.py](file:///c:/Users/DELL/Desktop/RAG%20Project/backend/routes/documents.py), [backend/services/pii_service.py](file:///c:/Users/DELL/Desktop/RAG%20Project/backend/services/pii_service.py)) with `/api/v1/pii/ready`, `/api/v1/pii/detect`, `/api/v1/pii/mask`, and unified `/api/v1/documents/process` (PDF/PNG/JPG/JPEG/TIFF OCR + Stage 1 `v2` classification on cleaned text + Stage 2 masking on original raw text, singleton `lru_cache` CPU DistilBERT, 1-slot PII semaphore with timeout reaper, `Cache-Control: no-store`, `928.83 MiB` combined RSS, live `/docs` verified; [docs/stage2_closure.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_closure.md)).
+  - **Stage 2 Closed (`PARTIAL GO`):** Stage 1 `v2` remains untouched (`production_approved = false`); Stage 3 (Gemini extraction), Stage 4 (RAG), and Stage 5 (LangGraph) remain pending user approval.
 
-## Running the Local Classification API (Phase 1.6)
+## Running the Local Classification & PII API (Stage 1 + Stage 2)
 
-Start the single-worker local server on `127.0.0.1:8000` (requires `models/active_model.json`, `models/v2/*`, and Tesseract OCR with `eng`):
+Start the single-worker local server on `127.0.0.1:8000` (requires `models/active_model.json`, `models/v2/*`, `models/pii/full/best_model/*`, and Tesseract OCR with `eng`):
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
 - **Interactive OpenAPI Docs:** `http://127.0.0.1:8000/docs` (Swagger UI), `http://127.0.0.1:8000/redoc`, `http://127.0.0.1:8000/openapi.json`
-- **Endpoints:**
+- **Stage 1 Endpoints:**
   - `GET /api/v1/health` — Process liveness check
   - `GET /api/v1/ready` — Verifies V2 model SHA-256 integrity and Tesseract `eng` availability (HTTP `503` if unavailable)
   - `GET /api/v1/model/info` — Public classifier metadata, thresholds, supported formats, and limitations
   - `POST /api/v1/classify` — Single multipart upload (`PDF`, `PNG`, `JPG`, `JPEG`, `TIFF`)
   - `POST /api/v1/classify/batch` — Multi-file upload (up to `5` files, `30 MiB` total)
   - `POST /api/v1/classify/text` — JSON raw text classification (`{"text": "..."}`)
+- **Stage 2 PII & Unified Endpoints (`Cache-Control: no-store`, `production_approved=false`):**
+  - `GET /api/v1/pii/ready` — Verifies DistilBERT + hybrid PII model integrity (`hybrid_default`, CPU 2 threads, 1-slot concurrency) and lists canonical categories + `AADHAAR`/`PAN`/`UPI_ID`
+  - `POST /api/v1/pii/detect` — Scans JSON text and returns offset/category/confidence/review metadata without returning raw PII substrings
+  - `POST /api/v1/pii/mask` — Masks JSON text via `entity_replacement`, `partial_masking`, or `complete_redaction` (supports `categories`, `include_indian_pii`, and `reviewed_spans`)
+  - `POST /api/v1/documents/process` — Unified multipart upload: validates & extracts PDF/image text (`PyMuPDF`/`Tesseract`), classifies cleaned text via Stage 1 `v2` (`Unknown` still proceeds to PII scanning), and masks original extracted text via Stage 2
+
+**Fictional PII Detection, Masking & Document Processing Examples:**
+
+```powershell
+# 1. Text-based PII detection (metadata only, no raw entities returned)
+curl.exe -s -X POST http://127.0.0.1:8000/api/v1/pii/detect `
+  -H "Content-Type: application/json" `
+  -d "{\"text\":\"Applicant: Riya Sharma\nEmail: riya.sharma@example.com\nPAN: ABCPK1234F\"}"
+
+# 2. Text masking (entity_replacement | partial_masking | complete_redaction)
+curl.exe -s -X POST http://127.0.0.1:8000/api/v1/pii/mask `
+  -H "Content-Type: application/json" `
+  -d "{\"text\":\"Applicant: Riya Sharma\nEmail: riya.sharma@example.com\nPAN: ABCPK1234F\",\"mode\":\"partial_masking\"}"
+
+# 3. Unified PDF / image classification + PII masking
+curl.exe -s -F "file=@sample_invoice.pdf" -F "mode=entity_replacement" `
+  http://127.0.0.1:8000/api/v1/documents/process
+```
+
+**Interpreting Metadata & Limitations:**
+- **`classification`:** Shows Stage 1 predicted class (`Invoice`, `Receipt`, `Resume`, `Letter`, `Form`, or `Unknown`), familiarity/confidence metrics, and `manual_review_recommended`.
+- **`entities` / `entities_metadata`:** Reports `label`, optional Indian `subtype` (`AADHAAR`, `PAN`, `UPI_ID`), original `[start, end)` (and `[masked_start, masked_end)` when masking), `detection_method`, and uncalibrated `confidence` (`confidence_is_calibrated: false`).
+- **`review_required`:** `true` when low-confidence spans appear, `use_neural_fallback=true`, or `partial_masking` is used; `review_required: false` does **not** guarantee zero remaining sensitive entities. Text-level redaction does **not** permanently redact binary PDFs or images, and `partial_masking` is **not** anonymization.
 
 **Example Request & Illustrative Response (`POST /api/v1/classify`):**
 

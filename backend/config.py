@@ -10,10 +10,11 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ml.config import PROJECT_ROOT, resolve_models_dir, resolve_tesseract_cmd
+from ml.pii.import_model import EXPECTED_FULL_WEIGHTS_SHA256
 
 
 class Settings(BaseSettings):
-    """Configurable local FastAPI server, upload, OCR, and security settings."""
+    """Configurable local FastAPI server, upload, OCR, PII, and security settings."""
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
@@ -21,8 +22,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "DocuSafe AI — Document Classification API"
-    app_version: str = "0.1.0"
+    app_name: str = "DocuSafe AI — Document Classification & PII Protection API"
+    app_version: str = "0.2.0"
     api_prefix: str = "/api/v1"
 
     api_host: str = Field(default="127.0.0.1")
@@ -54,6 +55,20 @@ class Settings(BaseSettings):
     max_processing_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
     max_concurrent_ocr: int = Field(default=1, ge=1, le=4)
     ocr_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
+
+    # Stage 2 PII DistilBERT + hybrid lifecycle & bounded CPU concurrency
+    pii_model_dir: Path | None = Field(default=None)
+    pii_expected_weights_sha256: str | None = Field(default=EXPECTED_FULL_WEIGHTS_SHA256)
+    pii_cpu_threads: int = Field(default=2, ge=1, le=8)
+    max_concurrent_pii: int = Field(default=1, ge=1, le=4)
+    pii_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
+
+    @field_validator("pii_model_dir", mode="before")
+    @classmethod
+    def _empty_pii_dir_to_none(cls, v: Any) -> Path | None:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return Path(v).expanduser().resolve()
 
     @field_validator("models_dir", mode="before")
     @classmethod

@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 CONFIDENCE_DISCLAIMER = (
     "Model confidence is an estimated baseline score, not a guarantee of correctness, "
     "document authenticity, or supported-category membership."
+)
+
+PII_REQUIRED_WARNINGS: tuple[str, ...] = (
+    "Confidence scores are uncalibrated model/pattern scores, not probabilities of true PII.",
+    "Automated PII detection may miss sensitive entities or misclassify spans; manual review is recommended before sharing.",
+    "A review_required=false value is not a guarantee that no remaining sensitive information exists in the document.",
+    "Partial masking is not anonymization and preserves characters or domains that may identify individuals.",
+    "Redaction is strictly character-level text replacement and does not permanently redact the original PDF binary or raster image.",
 )
 
 ReviewStatusType = Literal[
@@ -141,3 +149,226 @@ class ErrorResponse(BaseModel):
     request_id: str
     error_code: str
     message: str
+
+
+MaskingModeLiteral = Literal["entity_replacement", "partial_masking", "complete_redaction"]
+
+
+class PIIReadyResponse(BaseModel):
+    """Readiness and configuration summary for Stage 2 DistilBERT + hybrid PII service."""
+
+    ready: bool
+    model_loaded: bool
+    integrity_verified: bool
+    model_version: str | None = None
+    detection_mode: str
+    device: Literal["cpu"] = "cpu"
+    cpu_threads: int
+    max_concurrent_pii: int
+    supported_entity_categories: list[str]
+    supported_indian_subtypes: list[str]
+    supported_masking_modes: list[str]
+    production_approved: bool = False
+    reason: str | None = None
+
+
+class ReviewedSpanInput(BaseModel):
+    """Optional manual-review span correction supplied by the caller (contains offsets/labels only)."""
+
+    action: Literal["add", "replace", "relabel", "suppress", "reject"] = "add"
+    label: str = Field(default="", description="Canonical PII entity label or AADHAAR/PAN/UPI_ID.")
+    subtype: str | None = Field(default=None, description="Optional Indian PII subtype (AADHAAR, PAN, UPI_ID).")
+    start: int = Field(ge=0, description="Zero-based inclusive start character offset in the input text.")
+    end: int = Field(gt=0, description="Zero-based exclusive end character offset in the input text.")
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    review_required: bool = False
+
+
+class PIIDetectRequest(BaseModel):
+    """Validated JSON request for text-based PII detection without raw entity leakage."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "text": "Applicant: Riya Sharma\nEmail: riya.sharma@example.com\nAadhaar: 2341 2341 2346\nPAN: ABCPK1234F",
+                "categories": None,
+                "include_indian_pii": True,
+                "use_neural_fallback": False,
+            }
+        }
+    )
+
+    text: str = Field(
+        ...,
+        max_length=100_000,
+        description="Raw document text to scan for sensitive entities (max 100,000 characters).",
+    )
+    categories: list[str] | None = Field(
+        default=None,
+        description="Optional list of entity categories or Indian subtypes to retain.",
+    )
+    include_indian_pii: bool = Field(
+        default=True,
+        description="Include Verhoeff-validated Aadhaar, cued PAN, and UPI_ID detection rules.",
+    )
+    use_neural_fallback: bool = Field(
+        default=False,
+        description="Bypass hybrid deterministic rules and use untouched DistilBERT neural predictions only.",
+    )
+
+
+class DetectedEntityMetadataSchema(BaseModel):
+    """Privacy-safe detected entity span metadata (never exposes raw sensitive values)."""
+
+    label: str
+    subtype: str | None = None
+    start: int = Field(ge=0)
+    end: int = Field(gt=0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    confidence_is_calibrated: Literal[False] = False
+    detection_method: str
+    review_required: bool
+
+
+class PIIDetectResponse(BaseModel):
+    """Structured privacy-safe PII detection response without raw text values."""
+
+    request_id: str
+    status: Literal["success"]
+    detection_mode: str
+    model_version: str
+    total_detected_entities: int = Field(ge=0)
+    entity_counts_by_category: dict[str, int]
+    supplemental_indian_pii_counts: dict[str, int]
+    uncertain_detections: int = Field(ge=0)
+    review_required: bool
+    entities: list[DetectedEntityMetadataSchema]
+    processing_time_ms: float = Field(ge=0.0)
+    production_approved: bool = False
+    pii_warnings: list[str]
+
+
+class PIIMaskRequest(BaseModel):
+    """Validated JSON request for configurable text-level PII masking."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "text": "Applicant: Riya Sharma\nEmail: riya.sharma@example.com\nMobile: +91 9822011223\nPAN: ABCPK1234F",
+                "mode": "entity_replacement",
+                "categories": None,
+                "include_indian_pii": True,
+                "preserve_subtype_placeholders": True,
+                "use_neural_fallback": False,
+            }
+        }
+    )
+
+    text: str = Field(
+        ...,
+        max_length=100_000,
+        description="Raw document text to detect and mask at text level (max 100,000 characters).",
+    )
+    mode: MaskingModeLiteral = Field(
+        default="entity_replacement",
+        description="Masking mode: entity_replacement, partial_masking, or complete_redaction.",
+    )
+    categories: list[str] | None = Field(
+        default=None,
+        description="Optional selective category filter (canonical types or AADHAAR/PAN/UPI_ID).",
+    )
+    include_indian_pii: bool = True
+    preserve_subtype_placeholders: bool = True
+    reviewed_spans: list[ReviewedSpanInput] | None = None
+    use_neural_fallback: bool = False
+
+
+class MaskedEntityMetadataSchema(BaseModel):
+    """Offset-tracked privacy-safe metadata for each masked entity span."""
+
+    label: str
+    subtype: str | None = None
+    original_start: int = Field(ge=0)
+    original_end: int = Field(gt=0)
+    masked_start: int = Field(ge=0)
+    masked_end: int = Field(gt=0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    confidence_is_calibrated: Literal[False] = False
+    detection_method: str
+    review_required: bool
+
+
+class PIIMaskResponse(BaseModel):
+    """Structured text-level PII masking result."""
+
+    request_id: str
+    status: Literal["success"]
+    masked_text: str
+    mode: MaskingModeLiteral
+    detection_mode: str
+    model_version: str
+    total_detected_entities: int = Field(ge=0)
+    total_masked_entities: int = Field(ge=0)
+    entity_counts_by_category: dict[str, int]
+    supplemental_indian_pii_counts: dict[str, int]
+    uncertain_detections: int = Field(ge=0)
+    review_required: bool
+    entities_metadata: list[MaskedEntityMetadataSchema]
+    processing_time_ms: float = Field(ge=0.0)
+    production_approved: bool = False
+    disclaimer: str
+    pii_warnings: list[str]
+
+
+class DocumentClassificationSummary(BaseModel):
+    """Stage 1 classification outcome inside a combined document processing response."""
+
+    predicted_label: str
+    candidate_known_class: str | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    probability_margin: float | None = Field(default=None, ge=0.0, le=1.0)
+    document_familiarity: DocumentFamiliaritySchema | None = None
+    accepted: bool
+    rejection_reasons: list[str]
+    manual_review_recommended: bool
+    review_status: ReviewStatusType
+    model_version: str
+    confidence_disclaimer: str = CONFIDENCE_DISCLAIMER
+
+
+class DocumentPIIMaskingSummary(BaseModel):
+    """Stage 2 text-level PII masking outcome inside a combined document processing response."""
+
+    masked_text: str
+    mode: MaskingModeLiteral
+    detection_mode: str
+    model_version: str
+    total_detected_entities: int = Field(ge=0)
+    total_masked_entities: int = Field(ge=0)
+    entity_counts_by_category: dict[str, int]
+    supplemental_indian_pii_counts: dict[str, int]
+    uncertain_detections: int = Field(ge=0)
+    review_required: bool
+    entities_metadata: list[MaskedEntityMetadataSchema]
+    processing_time_ms: float = Field(ge=0.0)
+    disclaimer: str
+    pii_warnings: list[str]
+
+
+class DocumentProcessResponse(BaseModel):
+    """Combined Stage 1 classification and Stage 2 text-level PII masking result for uploaded files."""
+
+    request_id: str
+    status: Literal["success"]
+    filename: str
+    file_format: str
+    extraction_method: str
+    page_count: int = Field(ge=1)
+    classification: DocumentClassificationSummary
+    pii_masking: DocumentPIIMaskingSummary
+    review_required: bool
+    text_redaction_only: Literal[True] = True
+    production_approved: bool = False
+    processing_time_ms: float = Field(ge=0.0)
+    classification_time_ms: float = Field(ge=0.0)
+    pii_processing_time_ms: float = Field(ge=0.0)

@@ -18,9 +18,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.config import Settings, get_settings
-from backend.routes import classification, health, model
+from backend.routes import classification, documents, health, model, pii
 from backend.schemas import ErrorResponse
 from backend.services.model_service import ModelService
+from backend.services.pii_service import PIIService
 from backend.utils.exceptions import APIError
 
 _logger = logging.getLogger("docusafe.api")
@@ -42,12 +43,19 @@ class RequestContextAndBodyLimitMiddleware:
         self.app = app
         self.settings = settings
         prefix = settings.api_prefix.rstrip("/")
+        self._no_store_prefixes = (
+            f"{prefix}/pii",
+            f"{prefix}/documents/process",
+        )
         self._route_limits: dict[str, int] = {
             f"{prefix}/classify": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/classify/batch": (
                 settings.max_batch_size_bytes + settings.max_batch_multipart_overhead_bytes
             ),
             f"{prefix}/classify/text": settings.max_text_request_bytes,
+            f"{prefix}/pii/detect": settings.max_text_request_bytes,
+            f"{prefix}/pii/mask": settings.max_text_request_bytes,
+            f"{prefix}/documents/process": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
         }
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -118,6 +126,9 @@ class RequestContextAndBodyLimitMiddleware:
                 status_code = int(message.get("status", 200))
                 headers = MutableHeaders(scope=message)
                 headers["X-Request-ID"] = rid
+                if any(path.startswith(np) for np in self._no_store_prefixes):
+                    headers["Cache-Control"] = "no-store"
+                    headers["Pragma"] = "no-cache"
             await send(message)
 
         try:
@@ -158,6 +169,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         t0 = time.perf_counter()
         application.state.settings = settings
         application.state.ocr_semaphore = asyncio.Semaphore(settings.max_concurrent_ocr)
+        application.state.pii_semaphore = asyncio.Semaphore(settings.max_concurrent_pii)
         workers: set[asyncio.Task[Any]] = set()
         application.state.active_workers = workers
 
@@ -165,15 +177,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         svc.load_active_model()
         application.state.model_service = svc
 
+        pii_svc = PIIService(settings)
+        pii_svc.load_pii_model()
+        application.state.pii_service = pii_svc
+
         startup_ms = (time.perf_counter() - t0) * 1000.0
         application.state.startup_time_ms = round(startup_ms, 2)
         _logger.info(
-            "Startup finished: ready=%s model_loaded=%s integrity=%s ocr=%s load_ms=%.2f startup_ms=%.2f",
+            "Startup finished: ready=%s model_loaded=%s integrity=%s ocr=%s pii_ready=%s load_ms=%.2f pii_load_ms=%.2f startup_ms=%.2f",
             svc.is_ready,
             svc.model_loaded,
             svc.integrity_verified,
             svc.ocr_available,
+            pii_svc.is_ready,
             svc.model_load_time_ms or 0.0,
+            pii_svc.model_load_time_ms or 0.0,
             startup_ms,
         )
         try:
@@ -187,9 +205,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         title=settings.app_name,
         version=settings.app_version,
         description=(
-            "Local Stage 1 classical ML document classification API for PDF, PNG, JPG, JPEG, and TIFF "
-            "documents across five canonical classes (Invoice, Receipt, Resume, Letter, Form) with "
-            "Unknown rejection. Non-production academic baseline."
+            "Local DocuSafe AI API combining Stage 1 classical ML document classification (PDF, PNG, JPG, JPEG, TIFF "
+            "across Invoice, Receipt, Resume, Letter, Form with Unknown rejection) and Stage 2 DistilBERT + hybrid PII "
+            "detection and text-level masking (entity_replacement, partial_masking, complete_redaction). Non-production local build."
         ),
         docs_url="/docs",
         redoc_url="/redoc",
@@ -248,6 +266,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     application.include_router(health.router, prefix=settings.api_prefix)
     application.include_router(model.router, prefix=settings.api_prefix)
     application.include_router(classification.router, prefix=settings.api_prefix)
+    application.include_router(pii.router, prefix=settings.api_prefix)
+    application.include_router(documents.router, prefix=settings.api_prefix)
     return application
 
 

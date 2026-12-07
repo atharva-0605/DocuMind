@@ -10,6 +10,7 @@ from fastapi import Request
 
 from backend.config import Settings, get_settings
 from backend.services.model_service import ModelService
+from backend.services.pii_service import PIIService
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -28,12 +29,31 @@ def get_model_service(request: Request) -> ModelService:
     return svc
 
 
+def get_pii_service(request: Request) -> PIIService:
+    """Return singleton Stage 2 PIIService initialized during FastAPI lifespan."""
+    svc: PIIService | None = getattr(request.app.state, "pii_service", None)
+    if svc is None:  # pragma: no cover - defensive fallback if lifespan wasn't entered
+        svc = PIIService(get_app_settings(request))
+        svc.load_pii_model()
+        request.app.state.pii_service = svc
+    return svc
+
+
 def get_ocr_semaphore(request: Request) -> asyncio.Semaphore:
     """Return bounded OCR concurrency semaphore stored on app.state."""
     sem: asyncio.Semaphore | None = getattr(request.app.state, "ocr_semaphore", None)
     if sem is None:  # pragma: no cover - defensive fallback
         sem = asyncio.Semaphore(get_app_settings(request).max_concurrent_ocr)
         request.app.state.ocr_semaphore = sem
+    return sem
+
+
+def get_pii_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return bounded Stage 2 CPU PII inference concurrency semaphore stored on app.state."""
+    sem: asyncio.Semaphore | None = getattr(request.app.state, "pii_semaphore", None)
+    if sem is None:  # pragma: no cover - defensive fallback
+        sem = asyncio.Semaphore(get_app_settings(request).max_concurrent_pii)
+        request.app.state.pii_semaphore = sem
     return sem
 
 
