@@ -12,6 +12,7 @@ from backend.config import Settings, get_settings
 from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
+from backend.services.rag_service import RAGAPIService
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -86,6 +87,28 @@ def get_genai_workflow_service(request: Request) -> GenAIWorkflowService:
             pii_service=get_pii_service(request),
         )
         request.app.state.genai_workflow_service = svc
+    return svc
+
+
+def get_rag_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return bounded Stage 4 RAG execution concurrency semaphore stored on app.state."""
+    sem: asyncio.Semaphore | None = getattr(request.app.state, "rag_semaphore", None)
+    if sem is None:  # pragma: no cover - defensive fallback
+        sem = asyncio.Semaphore(get_app_settings(request).max_concurrent_rag)
+        request.app.state.rag_semaphore = sem
+    return sem
+
+
+def get_rag_api_service(request: Request) -> RAGAPIService:
+    """Return singleton Stage 4 RAGAPIService initialized during FastAPI lifespan."""
+    svc: RAGAPIService | None = getattr(request.app.state, "rag_api_service", None)
+    if svc is None:  # pragma: no cover - defensive fallback
+        svc = RAGAPIService(
+            get_app_settings(request),
+            model_service=get_model_service(request),
+            pii_service=get_pii_service(request),
+        )
+        request.app.state.rag_api_service = svc
     return svc
 
 

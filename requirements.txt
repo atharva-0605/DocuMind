@@ -36,3 +36,13 @@ safetensors==0.8.0
 # Stage 3, Phase 3.1 (Gemini API & LangChain Integration)
 langchain==1.5.2
 langchain-google-genai==4.5.4
+
+# Stage 4, Phase 4.1 (RAG Initialization & Document Chunking)
+langchain-text-splitters==1.2.0
+
+# Stage 4, Phase 4.2 (Local Embedding Generation)
+sentence-transformers==6.3.0
+
+# Stage 4, Phase 4.3 (PostgreSQL + pgvector Persistent Storage)
+psycopg[binary]==3.3.9
+pgvector==0.5.1

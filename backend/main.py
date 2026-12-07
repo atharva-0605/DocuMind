@@ -18,11 +18,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.config import Settings, get_settings
-from backend.routes import analysis, classification, documents, health, model, pii
+from backend.routes import analysis, classification, documents, health, model, pii, rag
 from backend.schemas import ErrorResponse
 from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
+from backend.services.rag_service import RAGAPIService
 from backend.utils.exceptions import APIError
 
 _logger = logging.getLogger("docusafe.api")
@@ -49,8 +50,10 @@ class RequestContextAndBodyLimitMiddleware:
             f"{prefix}/documents/process",
             f"{prefix}/genai",
             f"{prefix}/analysis",
+            f"{prefix}/rag",
         )
         self._analysis_prefix = f"{prefix}/analysis/"
+        self._rag_qa_prefix = f"{prefix}/rag/qa/"
         self._route_limits: dict[str, int] = {
             f"{prefix}/classify": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/classify/batch": (
@@ -61,6 +64,10 @@ class RequestContextAndBodyLimitMiddleware:
             f"{prefix}/pii/mask": settings.max_text_request_bytes,
             f"{prefix}/documents/process": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/analysis/start": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
+            f"{prefix}/rag/documents": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
+            f"{prefix}/rag/session": settings.max_text_request_bytes,
+            f"{prefix}/rag/search": settings.max_text_request_bytes,
+            f"{prefix}/rag/qa/prepare": settings.max_text_request_bytes,
         }
 
     def _resolve_body_limit(self, method: str, path: str) -> int | None:
@@ -71,6 +78,8 @@ class RequestContextAndBodyLimitMiddleware:
         if path.startswith(self._analysis_prefix) and (
             path.endswith("/authorize") or path.endswith("/confirm-classification")
         ):
+            return self.settings.max_text_request_bytes
+        if path.startswith(self._rag_qa_prefix) and path.endswith("/authorize"):
             return self.settings.max_text_request_bytes
         return None
 
@@ -187,6 +196,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         application.state.ocr_semaphore = asyncio.Semaphore(settings.max_concurrent_ocr)
         application.state.pii_semaphore = asyncio.Semaphore(settings.max_concurrent_pii)
         application.state.genai_semaphore = asyncio.Semaphore(settings.max_concurrent_genai)
+        application.state.rag_semaphore = asyncio.Semaphore(settings.max_concurrent_rag)
         workers: set[asyncio.Task[Any]] = set()
         application.state.active_workers = workers
 
@@ -204,6 +214,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             pii_service=pii_svc,
         )
         application.state.genai_workflow_service = genai_wf_svc
+
+        rag_api_svc = RAGAPIService(
+            settings,
+            model_service=svc,
+            pii_service=pii_svc,
+        )
+        rag_api_svc.warm_startup_if_enabled()
+        application.state.rag_api_service = rag_api_svc
 
         startup_ms = (time.perf_counter() - t0) * 1000.0
         application.state.startup_time_ms = round(startup_ms, 2)
@@ -227,6 +245,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            rag_api_svc.shutdown_cleanup()
             genai_wf_svc.shutdown_cleanup()
 
     application = FastAPI(
@@ -235,9 +254,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         description=(
             "Local DocuSafe AI API combining Stage 1 classical ML document classification (PDF, PNG, JPG, JPEG, TIFF "
             "across Invoice, Receipt, Resume, Letter, Form with Unknown rejection), Stage 2 DistilBERT + hybrid PII "
-            "detection and text-level masking, and Stage 3 resumable GenAI analysis with mandatory two-checkpoint privacy "
-            "authorization (GET /genai/ready, POST /analysis/start -> /review -> /authorize -> /confirm-classification -> "
-            "DELETE /analysis/{workflow_id}). Non-production local build."
+            "detection and text-level masking, Stage 3 resumable GenAI analysis with mandatory two-checkpoint privacy "
+            "authorization, and Stage 4 privacy-gated RAG indexing, semantic search, and cited Gemini Q&A "
+            "(GET /rag/ready, POST /rag/session -> /rag/documents -> /rag/search -> /rag/qa/prepare -> /authorize). "
+            "Non-production local build."
         ),
         docs_url="/docs",
         redoc_url="/redoc",
@@ -300,6 +320,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     application.include_router(documents.router, prefix=settings.api_prefix)
     application.include_router(analysis.genai_router, prefix=settings.api_prefix)
     application.include_router(analysis.analysis_router, prefix=settings.api_prefix)
+    application.include_router(rag.router, prefix=settings.api_prefix)
     return application
 
 

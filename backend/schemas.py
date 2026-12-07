@@ -530,3 +530,300 @@ class WorkflowDeleteResponse(BaseModel):
     external_transmission_recallable: Literal[False] = False
     message: str
     production_approved: Literal[False] = False
+
+
+Stage4CategoryLiteral = Literal["Invoice", "Receipt", "Resume", "Letter", "Form", "Unknown"]
+RAGAnswerAPIStatusLiteral = Literal[
+    "answered",
+    "insufficient_evidence",
+    "conflicting_evidence",
+    "unavailable",
+    "rejected",
+]
+
+
+class RAGReadyResponse(BaseModel):
+    """Sanitized Stage 4 RAG readiness status (never exposes credentials or DSNs)."""
+
+    status: Literal["ready", "disabled", "degraded"]
+    rag_enabled: bool
+    embedding_model_ready: bool
+    embedding_model: str
+    embedding_revision: str
+    embedding_dimensions: int
+    database_ready: bool
+    database_configured: bool
+    pgvector_installed: bool = False
+    pgvector_version: str | None = None
+    schema_ready: bool = False
+    genai_enabled: bool
+    api_key_configured: bool
+    configured_gemini_model: str
+    external_tracing_enabled: Literal[False] = False
+    active_sessions: int = Field(ge=0)
+    max_sessions: int = Field(ge=1)
+    session_ttl_seconds: float = Field(gt=0.0)
+    max_preparations_per_session: int = Field(ge=1)
+    auth_mode: Literal["local_dev_ephemeral_session"] = "local_dev_ephemeral_session"
+    production_approved: Literal[False] = False
+    reason: str | None = None
+
+
+class RAGSessionCreateRequest(BaseModel):
+    """Optional configuration when opening a bounded local-development RAG session."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"example": {"ttl_seconds": 1800.0}},
+    )
+
+    ttl_seconds: float | None = Field(
+        default=None,
+        gt=10.0,
+        le=7200.0,
+        description="Optional custom session TTL in seconds (capped at 7200s).",
+    )
+
+
+class RAGSessionCreateResponse(BaseModel):
+    """Protected local-dev RAG session credentials returned once upon creation."""
+
+    request_id: str
+    session_id: str
+    owner_id: str
+    session_access_token: str = Field(
+        ...,
+        description="Scoped session token required as X-RAG-Session-Token alongside X-RAG-Session-ID.",
+    )
+    token_headers: tuple[str, str] = ("X-RAG-Session-ID", "X-RAG-Session-Token")
+    expires_in_seconds: float = Field(gt=0.0)
+    auth_mode: Literal["local_dev_ephemeral_session"] = "local_dev_ephemeral_session"
+    session_policy_note: str
+    production_approved: Literal[False] = False
+
+
+class RAGDocumentSummarySchema(BaseModel):
+    """Privacy-masked document record persisted in PostgreSQL/pgvector."""
+
+    document_id: str
+    owner_id: str
+    document_name: str
+    document_category: Stage4CategoryLiteral
+    content_hash: str
+    chunk_count: int = Field(ge=0)
+    created_at: str
+
+
+class RAGDocumentIndexResponse(BaseModel):
+    """Outcome of multipart document extraction, classification, masking, chunking, and pgvector indexing."""
+
+    request_id: str
+    status: Literal["success"] = "success"
+    document: RAGDocumentSummarySchema
+    is_duplicate: bool
+    classification: DocumentClassificationSummary
+    embedding_model: str
+    embedding_dimensions: int
+    pii_entities_masked: int = Field(ge=0)
+    privacy_warnings: list[str] = Field(default_factory=list)
+    processing_time_ms: float = Field(ge=0.0)
+    production_approved: Literal[False] = False
+
+
+class RAGDocumentListResponse(BaseModel):
+    """Owner-scoped list of indexed documents."""
+
+    request_id: str
+    owner_id: str
+    total_documents: int = Field(ge=0)
+    documents: list[RAGDocumentSummarySchema] = Field(default_factory=list)
+    production_approved: Literal[False] = False
+
+
+class RAGDocumentDetailResponse(BaseModel):
+    """Owner-scoped single document metadata lookup."""
+
+    request_id: str
+    document: RAGDocumentSummarySchema
+    production_approved: Literal[False] = False
+
+
+class RAGDocumentDeleteResponse(BaseModel):
+    """Confirmation of PostgreSQL document deletion and cascade chunk/embedding removal."""
+
+    request_id: str
+    document_id: str
+    deleted: bool
+    chunks_removed_via_cascade: Literal[True] = True
+    pending_preparations_invalidated: int = Field(default=0, ge=0)
+    message: str
+    production_approved: Literal[False] = False
+
+
+class RAGSearchRequest(BaseModel):
+    """Owner-scoped local semantic similarity search request."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "query": "What is the total tuition amount paid and balance due?",
+                "top_k": 5,
+                "min_score": 0.30,
+                "document_category": "Receipt",
+            }
+        },
+    )
+
+    query: str = Field(..., min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=20)
+    min_score: float = Field(default=0.30, ge=-1.0, le=1.0)
+    max_context_chars: int = Field(default=6000, ge=200, le=24_000)
+    document_id: str | None = Field(default=None, max_length=96)
+    document_category: Stage4CategoryLiteral | None = None
+
+
+class RAGSearchMatchSchema(BaseModel):
+    """Single masked chunk returned from local PostgreSQL/pgvector exact cosine similarity search."""
+
+    chunk_id: str
+    document_id: str
+    document_name: str
+    document_category: Stage4CategoryLiteral
+    chunk_index: int = Field(ge=0)
+    chunk_text: str
+    similarity_score: float = Field(ge=-1.0, le=1.0)
+    page_number: int | None = None
+    char_start: int | None = None
+    char_end: int | None = None
+    offset_scope: str
+    untrusted_content: Literal[True] = True
+
+
+class RAGSearchResponse(BaseModel):
+    """Local pgvector semantic search results without calling external LLMs."""
+
+    request_id: str
+    query_sha256: str
+    total_matches: int = Field(ge=0)
+    has_sufficient_evidence: bool
+    matches: list[RAGSearchMatchSchema] = Field(default_factory=list)
+    retrieval_statistics: dict[str, Any]
+    privacy_warnings: list[str] = Field(default_factory=list)
+    production_approved: Literal[False] = False
+
+
+class RAGQAPrepareRequest(BaseModel):
+    """Step 1 RAG Q&A request: retrieve owner-scoped chunks and prepare privacy-reviewed payload."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "question": "How much tuition fee was paid in total?",
+                "top_k": 5,
+                "min_score": 0.30,
+                "document_category": "Receipt",
+                "caller_redactions": [],
+            }
+        },
+    )
+
+    question: str = Field(..., min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=20)
+    min_score: float = Field(default=0.30, ge=-1.0, le=1.0)
+    max_context_chars: int = Field(default=6000, ge=200, le=24_000)
+    document_id: str | None = Field(default=None, max_length=96)
+    document_category: Stage4CategoryLiteral | None = None
+    caller_redactions: list[str] = Field(default_factory=list, max_length=32)
+
+
+class RAGQAPrepareResponse(BaseModel):
+    """Exact sanitized Q&A payload and SHA-256 fingerprint awaiting explicit authorization."""
+
+    request_id: str
+    preparation_id: str
+    owner_id: str
+    sanitized_question: str
+    sanitized_context: str
+    proposed_outbound_payload: str
+    payload_sha256: str
+    question_sha256: str
+    context_sha256: str
+    permitted_operation: Literal["rag_grounded_qa"] = "rag_grounded_qa"
+    document_ids: list[str] = Field(default_factory=list)
+    has_sufficient_evidence: bool
+    retrieval_statistics: dict[str, Any]
+    privacy_warnings: list[str] = Field(default_factory=list)
+    expires_in_seconds: float = Field(ge=0.0)
+    review_required: Literal[True] = True
+    production_approved: Literal[False] = False
+
+
+class RAGQAAuthorizeRequest(BaseModel):
+    """Step 2 RAG Q&A request: confirm exact outbound payload SHA-256 or reject transmission."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "approved": True,
+                "expected_payload_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            }
+        },
+    )
+
+    approved: bool = Field(..., description="Must be true to permit Gemini transmission.")
+    expected_payload_sha256: str = Field(
+        ...,
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Exact payload_sha256 returned by POST /api/v1/rag/qa/prepare.",
+    )
+
+
+class RAGAnswerCitationSchema(BaseModel):
+    """Verified citation referencing a retrieved masked chunk."""
+
+    document_id: str
+    document_name: str
+    document_category: Stage4CategoryLiteral
+    chunk_id: str
+    page_number: int | None = None
+    supporting_quote: str
+    similarity_score: float = Field(ge=-1.0, le=1.0)
+    citation_verified: bool = True
+    untrusted_content: Literal[True] = True
+
+
+class RAGQAAuthorizeResponse(BaseModel):
+    """Grounded Gemini answer with verified citations and timing diagnostics."""
+
+    request_id: str
+    preparation_id: str
+    question: str
+    answer: str
+    answer_status: RAGAnswerAPIStatusLiteral
+    citations: list[RAGAnswerCitationSchema] = Field(default_factory=list)
+    rejected_citations_count: int = Field(default=0, ge=0)
+    retrieval_statistics: dict[str, Any]
+    retrieval_time_ms: float = Field(ge=0.0)
+    generation_time_ms: float = Field(ge=0.0)
+    total_processing_time_ms: float = Field(ge=0.0)
+    privacy_authorization_status: str
+    authorization_sha256: str | None = None
+    model_version: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    citation_validation_disclaimer: str
+    production_approved: Literal[False] = False
+
+
+class RAGQACancelResponse(BaseModel):
+    """Confirmation of pending question-preparation cancellation."""
+
+    request_id: str
+    preparation_id: str
+    cancelled: bool
+    message: str
+    production_approved: Literal[False] = False

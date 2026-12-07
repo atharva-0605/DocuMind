@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     max_concurrent_genai: int = Field(default=2, ge=1, le=4)
     genai_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
 
+    # Stage 4 RAG local-dev session, bounded preparation & CPU concurrency settings
+    max_rag_sessions: int = Field(default=16, ge=1, le=64)
+    rag_session_ttl_seconds: float = Field(default=1800.0, gt=10.0, le=7200.0)
+    max_rag_preparations_per_session: int = Field(default=16, ge=1, le=64)
+    max_concurrent_rag: int = Field(default=2, ge=1, le=4)
+    rag_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
+
     @field_validator("pii_model_dir", mode="before")
     @classmethod
     def _empty_pii_dir_to_none(cls, v: Any) -> Path | None:

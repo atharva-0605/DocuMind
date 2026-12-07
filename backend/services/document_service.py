@@ -125,6 +125,7 @@ class ExtractedDocument:
     page_count: int
     raw_text: str = field(default="", repr=False)
     extraction_quality_flags: tuple[str, ...] = ()
+    raw_page_texts: tuple[str, ...] = field(default=(), repr=False)
 
 
 def _extract_pdf_page_layout_text(page: pymupdf.Page, fallback_raw: str) -> tuple[str, list[str]]:
@@ -396,6 +397,7 @@ def _extract_from_temp_file_sync(
         page_count=page_count,
         raw_text=raw_combined,
         extraction_quality_flags=tuple(quality_flags),
+        raw_page_texts=tuple(raw_page_texts if raw_page_texts else page_texts),
     )
 
 
