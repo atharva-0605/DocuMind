@@ -14,7 +14,7 @@ from ml.config import PROJECT_ROOT
 # Ensure local .env values are loaded using existing project convention (never committed).
 load_dotenv(PROJECT_ROOT / ".env")
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GENAI_TIMEOUT_SECONDS = 20.0
 DEFAULT_GENAI_MAX_RETRIES = 1
 

@@ -32,7 +32,7 @@
 
 ## Stage 3 — Generative AI
 
-- [x] Phase 3.1: Gemini and LangChain integration *(PARTIAL GO — added `ml/genai/` with opt-in `GenAISettings` disabled by default, LangChain + `ChatGoogleGenerativeAI` structured client, two-stage external privacy sanitization + SHA-256 authorization gate, and semantic `Receipt`/document-purpose fallback preserving accepted Stage 1 results; `5` mocked/local GenAI tests passing, live Gemini call blocked pending local `GOOGLE_API_KEY`; see [docs/stage3_phase_3_1_genai_init.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage3_phase_3_1_genai_init.md))*.
+- [x] Phase 3.1: Gemini and LangChain integration *(GO — added `ml/genai/` with opt-in `GenAISettings` disabled by default, LangChain + `gemini-3.5-flash-lite` structured client replacing deprecated `gemini-2.5-flash`, two-stage privacy sanitization + SHA-256 authorization gate, and semantic fallback; `5` mocked tests + live Gemini API verification on `Receipt`/`Invoice`/`Unknown` + Stage 1 accepted bypass passed with zero PII/key leaks; see [docs/stage3_phase_3_1_genai_init.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage3_phase_3_1_genai_init.md))*.
 - [ ] Phase 3.2: Structured information extraction.
 - [ ] Phase 3.3: Document validation and summarization.
 
