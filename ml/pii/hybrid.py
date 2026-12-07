@@ -18,6 +18,11 @@ from tokenizers import Tokenizer
 
 from ml.pii import baseline as base
 from ml.pii.config import DEFAULT_PII_MAX_SEQ_LENGTH, DEFAULT_PII_STRIDE_TOKENS
+from ml.pii.contextual import (
+    apply_conservative_person_fp_filter,
+    detect_contextual_field_entities,
+    find_unresolved_sensitive_field_labels,
+)
 from ml.pii.error_analysis import _recompute_win_tokens_with_confidence
 from ml.pii.schema import BIO_LABELS, PII_ENTITY_TYPES
 from ml.pii.tokenization import tokenize_document_windows
@@ -113,6 +118,8 @@ _METHOD_RANK: dict[str, int] = {
     "email_rfc_selective": 88,
     "id_ssn_hyphenated": 86,
     "passport_context_disambiguated": 84,
+    "contextual_person_field": 82,
+    "contextual_id_field": 82,
     "neural_distilbert": 75,
     "bank_context_strict": 70,
     "phone_formatted": 68,
@@ -148,6 +155,20 @@ class HybridPIIConfig:
     enable_punctuation_trim: bool = False
     enable_commercial_ref_suppression: bool = True
     review_conf_threshold: float = 0.70
+    # Opt-in Phase 2.8 document-aware contextual rules (default False preserves frozen hybrid_default)
+    enable_contextual_field_rules: bool = False
+    enable_conservative_fp_suppression: bool = False
+
+    @classmethod
+    def document_aware(cls) -> "HybridPIIConfig":
+        """Return document-aware configuration built cleanly atop frozen hybrid_default."""
+        return cls(
+            enable_contextual_field_rules=True,
+            enable_conservative_fp_suppression=True,
+        )
+
+
+DOCUMENT_AWARE_PII_CONFIG: HybridPIIConfig = HybridPIIConfig.document_aware()
 
 
 def verhoeff_is_valid(digits: str) -> bool:
@@ -711,14 +732,50 @@ def predict_pii_hybrid(
     t_det0 = time.perf_counter()
     upi_spans = detect_upi_spans(text) if cfg.enable_indian_pii else []
     det_spans = detect_selective_deterministic_pii(text, config=cfg, upi_spans=upi_spans)
+
+    review_notes: list[str] = []
+    if cfg.enable_contextual_field_rules:
+        contextual_spans = detect_contextual_field_entities(text)
+        # Check for label conflicts between neural predictions and explicit field-label rules
+        for csp in contextual_spans:
+            c_st, c_en, c_lbl = int(csp["start"]), int(csp["end"]), str(csp["label"])
+            for nsp in neural_spans:
+                if str(nsp.get("label")) != c_lbl and max(c_st, int(nsp["start"])) < min(c_en, int(nsp["end"])):
+                    csp["review_required"] = True
+                    if "contextual_neural_conflict" not in review_notes:
+                        review_notes.append("contextual_neural_conflict")
+        det_spans.extend(contextual_spans)
+    else:
+        contextual_spans = []
+
+    eff_neural = neural_spans
+    if cfg.enable_conservative_fp_suppression:
+        eff_neural, fp_notes = apply_conservative_person_fp_filter(text, neural_spans, contextual_spans)
+        for note in fp_notes:
+            if note == "ambiguous_person_near_fee_context_retained" and note not in review_notes:
+                review_notes.append(note)
+
     canonical_entities = postprocess_pii_spans(
-        text, neural_spans, det_spans, upi_spans=upi_spans, config=cfg
+        text, eff_neural, det_spans, upi_spans=upi_spans, config=cfg
     )
+
+    unresolved_labels: list[str] = []
+    if cfg.enable_contextual_field_rules:
+        unresolved_labels = find_unresolved_sensitive_field_labels(
+            text, list(canonical_entities) + list(upi_spans)
+        )
+        if unresolved_labels and "unresolved_sensitive_field_label" not in review_notes:
+            review_notes.append("unresolved_sensitive_field_label")
+
     det_ms = round((time.perf_counter() - t_det0) * 1000.0, 3)
 
-    return {
+    result: dict[str, Any] = {
         "entities": canonical_entities,
         "supplemental_entities": upi_spans,
         "postprocess_and_rules_ms": det_ms,
         "total_latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }
+    if cfg.enable_contextual_field_rules or cfg.enable_conservative_fp_suppression:
+        result["review_notes"] = review_notes
+        result["unresolved_field_labels"] = unresolved_labels
+    return result

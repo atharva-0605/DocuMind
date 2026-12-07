@@ -97,6 +97,12 @@ def _parse_bool_form(raw: str | None, *, default: bool, field_name: str) -> bool
                                 "type": "string",
                                 "description": "Optional JSON array of reviewed span overrides.",
                             },
+                            "detection_profile": {
+                                "type": "string",
+                                "enum": ["hybrid_document_aware", "hybrid_default"],
+                                "default": "hybrid_document_aware",
+                                "description": "Hybrid detector profile: hybrid_document_aware (default) or frozen hybrid_default.",
+                            },
                             "use_neural_fallback": {
                                 "type": "boolean",
                                 "default": False,
@@ -156,10 +162,11 @@ async def process_document(
         )
 
     try:
-        mode, categories, reviewed_spans = parse_process_form_options(
+        mode, categories, reviewed_spans, detection_profile = parse_process_form_options(
             mode=form_fields.get("mode", "entity_replacement"),
             categories_raw=form_fields.get("categories"),
             reviewed_spans_raw=form_fields.get("reviewed_spans"),
+            detection_profile_raw=form_fields.get("detection_profile"),
         )
         include_indian_pii = _parse_bool_form(
             form_fields.get("include_indian_pii"), default=True, field_name="include_indian_pii"
@@ -183,6 +190,7 @@ async def process_document(
         include_indian_pii=include_indian_pii,
         preserve_subtype_placeholders=preserve_subtype_placeholders,
         reviewed_spans=reviewed_spans,
+        detection_profile=detection_profile,
         use_neural_fallback=use_neural_fallback,
         request_id=request_id,
         model_service=model_service,

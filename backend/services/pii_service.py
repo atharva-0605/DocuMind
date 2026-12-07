@@ -39,7 +39,7 @@ from backend.utils.exceptions import (
     ServiceUnavailableError,
 )
 from ml.pii.error_analysis import assert_privacy_safe_payload
-from ml.pii.hybrid import HybridPIIConfig, predict_pii_hybrid, predict_pii_neural
+from ml.pii.hybrid import DOCUMENT_AWARE_PII_CONFIG, HybridPIIConfig, predict_pii_hybrid, predict_pii_neural
 from ml.pii.masking import (
     ALLOWED_SELECTIVE_CATEGORIES,
     INDIAN_SUBTYPES,
@@ -66,6 +66,7 @@ class PIIService:
         self.settings = settings
         self.bundle: CachedPIIBundle | None = None
         self.masking_service: PIIMaskingService | None = None
+        self.default_profile_masking_service: PIIMaskingService | None = None
         self.model_loaded: bool = False
         self.integrity_verified: bool = False
         self.startup_error: str | None = None
@@ -77,6 +78,7 @@ class PIIService:
         t0 = time.perf_counter()
         self.bundle = None
         self.masking_service = None
+        self.default_profile_masking_service = None
         self.model_loaded = False
         self.integrity_verified = False
         self.startup_error = None
@@ -89,7 +91,8 @@ class PIIService:
                 expected_weights_sha256=self.settings.pii_expected_weights_sha256,
             )
             self.bundle = bundle
-            self.masking_service = PIIMaskingService(bundle)
+            self.masking_service = PIIMaskingService(bundle, hybrid_config=DOCUMENT_AWARE_PII_CONFIG)
+            self.default_profile_masking_service = PIIMaskingService(bundle, hybrid_config=HybridPIIConfig())
             self.model_loaded = True
             self.integrity_verified = True
         except FileNotFoundError:
@@ -111,7 +114,8 @@ class PIIService:
             "model_loaded": self.model_loaded,
             "integrity_verified": self.integrity_verified,
             "model_version": self.model_version if self.is_ready else None,
-            "detection_mode": "hybrid_default",
+            "detection_mode": "hybrid_document_aware",
+            "available_detection_profiles": ["hybrid_document_aware", "hybrid_default", "neural_fallback"],
             "device": "cpu",
             "cpu_threads": int(
                 self.bundle.metadata.get("cpu_threads", self.settings.pii_cpu_threads)
@@ -257,25 +261,34 @@ def _detect_sync(
     text: str,
     categories: Sequence[str] | None,
     include_indian_pii: bool,
+    detection_profile: str,
     use_neural_fallback: bool,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     selected_filter = set(categories) if categories is not None else None
+    detector_notes: list[str] = []
 
     if use_neural_fallback:
         canon = predict_pii_neural(text, model=bundle.model, tokenizer=bundle.tokenizer)
         supp: list[Mapping[str, Any]] = []
         detection_mode = "neural_fallback"
     else:
+        is_doc_aware = detection_profile != "hybrid_default"
+        cfg = HybridPIIConfig(
+            enable_indian_pii=include_indian_pii,
+            enable_contextual_field_rules=is_doc_aware,
+            enable_conservative_fp_suppression=is_doc_aware,
+        )
         det_out = predict_pii_hybrid(
             text,
             model=bundle.model,
             tokenizer=bundle.tokenizer,
-            config=HybridPIIConfig(enable_indian_pii=include_indian_pii),
+            config=cfg,
         )
         canon = det_out.get("entities", [])
         supp = det_out.get("supplemental_entities", []) if include_indian_pii else []
-        detection_mode = "hybrid_default"
+        detector_notes = [str(n) for n in det_out.get("review_notes", []) if str(n)]
+        detection_mode = "hybrid_document_aware" if is_doc_aware else "hybrid_default"
 
     entities_meta: list[dict[str, Any]] = []
     cat_counts: Counter[str] = Counter()
@@ -318,13 +331,23 @@ def _detect_sync(
     entities_meta.sort(key=lambda item: (item["start"], item["end"], item["label"]))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
+    review_reasons: list[str] = []
+    if uncertain > 0:
+        review_reasons.append("uncertain_or_low_confidence_detections")
+    if use_neural_fallback:
+        review_reasons.append("neural_only_fallback_mode")
+    for n in detector_notes:
+        if n not in review_reasons:
+            review_reasons.append(n)
+
     return {
         "detection_mode": detection_mode,
         "total_detected_entities": len(entities_meta),
         "entity_counts_by_category": dict(sorted(cat_counts.items())),
         "supplemental_indian_pii_counts": {k: int(indian_counts.get(k, 0)) for k in ("AADHAAR", "PAN", "UPI_ID")},
         "uncertain_detections": uncertain,
-        "review_required": bool(uncertain > 0 or use_neural_fallback),
+        "review_required": bool(review_reasons),
+        "review_reasons": review_reasons,
         "entities": entities_meta,
         "processing_time_ms": elapsed_ms,
     }
@@ -335,6 +358,7 @@ async def detect_pii_in_text(
     text: str,
     categories: Sequence[str] | None,
     include_indian_pii: bool,
+    detection_profile: str = "hybrid_document_aware",
     use_neural_fallback: bool,
     request_id: str,
     pii_service: PIIService,
@@ -353,6 +377,7 @@ async def detect_pii_in_text(
                 text=text,
                 categories=norm_cats,
                 include_indian_pii=include_indian_pii,
+                detection_profile=detection_profile,
                 use_neural_fallback=use_neural_fallback,
             ),
             settings=settings,
@@ -395,6 +420,7 @@ async def mask_pii_in_text(
     include_indian_pii: bool,
     preserve_subtype_placeholders: bool,
     reviewed_spans: Sequence[Mapping[str, Any]] | None,
+    detection_profile: str = "hybrid_document_aware",
     use_neural_fallback: bool,
     request_id: str,
     pii_service: PIIService,
@@ -404,14 +430,19 @@ async def mask_pii_in_text(
 ) -> PIIMaskResponse:
     """Mask PII entities in raw text reusing cached DistilBERT model under bounded concurrency."""
     _require_ready_pii_service(pii_service)
-    assert pii_service.masking_service is not None
+    target_svc = (
+        pii_service.default_profile_masking_service
+        if detection_profile == "hybrid_default" and pii_service.default_profile_masking_service is not None
+        else pii_service.masking_service
+    )
+    assert target_svc is not None
     eff_mode, norm_cats = _validate_text_and_options(
         text, settings=settings, categories=categories, mode=mode
     )
 
     try:
         out = await run_pii_bounded(
-            lambda: pii_service.masking_service.mask_text(  # type: ignore[union-attr]
+            lambda: target_svc.mask_text(
                 text,
                 mode=eff_mode,
                 categories=norm_cats,
@@ -465,13 +496,21 @@ def parse_process_form_options(
     mode: str,
     categories_raw: str | None,
     reviewed_spans_raw: str | None,
-) -> tuple[MaskingMode, list[str] | None, list[dict[str, Any]] | None]:
+    detection_profile_raw: str | None = None,
+) -> tuple[MaskingMode, list[str] | None, list[dict[str, Any]] | None, str]:
     """Parse and validate multipart form options for /documents/process."""
     norm_mode = str(mode or "entity_replacement").strip().lower()
     if norm_mode not in VALID_MASKING_MODES:
         raise InvalidDocumentError(
             "INVALID_MASKING_MODE",
             f"Unsupported masking mode {mode!r}; expected one of {sorted(VALID_MASKING_MODES)}.",
+        )
+
+    eff_profile = str(detection_profile_raw or "hybrid_document_aware").strip().lower()
+    if eff_profile not in ("hybrid_document_aware", "hybrid_default"):
+        raise InvalidDocumentError(
+            "INVALID_DETECTION_PROFILE",
+            f"Unsupported detection_profile {detection_profile_raw!r}; expected 'hybrid_document_aware' or 'hybrid_default'.",
         )
 
     parsed_cats: list[str] | None = None
@@ -517,7 +556,7 @@ def parse_process_form_options(
             )
         parsed_spans = loaded_spans
 
-    return norm_mode, parsed_cats, parsed_spans  # type: ignore[return-value]
+    return norm_mode, parsed_cats, parsed_spans, eff_profile  # type: ignore[return-value]
 
 
 async def process_uploaded_document(
@@ -528,6 +567,7 @@ async def process_uploaded_document(
     include_indian_pii: bool,
     preserve_subtype_placeholders: bool,
     reviewed_spans: Sequence[Mapping[str, Any]] | None,
+    detection_profile: str = "hybrid_document_aware",
     use_neural_fallback: bool,
     request_id: str,
     model_service: ModelService,
@@ -587,9 +627,20 @@ async def process_uploaded_document(
     )
 
     # 4-5. Stage 2 PII detection + masking on ORIGINAL raw_text inside bounded CPU worker
+    doc_extra_reasons: list[str] = list(extracted.extraction_quality_flags)
+    if not accepted:
+        doc_extra_reasons.append("unknown_document_classification")
+
+    target_svc = (
+        pii_service.default_profile_masking_service
+        if detection_profile == "hybrid_default" and pii_service.default_profile_masking_service is not None
+        else pii_service.masking_service
+    )
+    assert target_svc is not None
+
     try:
         mask_out = await run_pii_bounded(
-            lambda: pii_service.masking_service.mask_text(  # type: ignore[union-attr]
+            lambda: target_svc.mask_text(
                 extracted.raw_text,
                 mode=mode,
                 categories=categories,
@@ -597,6 +648,7 @@ async def process_uploaded_document(
                 preserve_subtype_placeholders=preserve_subtype_placeholders,
                 reviewed_spans=reviewed_spans,
                 use_neural_fallback=use_neural_fallback,
+                extra_review_reasons=doc_extra_reasons,
             ),
             settings=settings,
             pii_semaphore=pii_semaphore,
@@ -625,6 +677,10 @@ async def process_uploaded_document(
         **mask_out,
     )
 
+    doc_review_reasons: list[str] = list(mask_out.get("review_reasons", []))
+    if manual_review_cls and "stage1_classification_manual_review" not in doc_review_reasons:
+        doc_review_reasons.append("stage1_classification_manual_review")
+
     total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
     resp = DocumentProcessResponse(
         request_id=request_id,
@@ -635,7 +691,9 @@ async def process_uploaded_document(
         page_count=extracted.page_count,
         classification=classification_summary,
         pii_masking=pii_summary,
-        review_required=bool(manual_review_cls or mask_out["review_required"]),
+        review_required=bool(manual_review_cls or mask_out["review_required"] or doc_review_reasons),
+        manual_review_recommended=True,
+        review_reasons=doc_review_reasons,
         text_redaction_only=True,
         production_approved=False,
         processing_time_ms=total_ms,

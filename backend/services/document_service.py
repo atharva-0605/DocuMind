@@ -124,6 +124,55 @@ class ExtractedDocument:
     extraction_method: str
     page_count: int
     raw_text: str = field(default="", repr=False)
+    extraction_quality_flags: tuple[str, ...] = ()
+
+
+def _extract_pdf_page_layout_text(page: pymupdf.Page, fallback_raw: str) -> tuple[str, list[str]]:
+    """Reconstruct top-to-bottom, left-to-right reading order and column gutters from PyMuPDF words.
+
+    Preserves exact field-label/value relationships on multi-column forms and receipts while
+    avoiding unnecessary OCR when native text is already usable.
+    """
+    words = page.get_text("words")
+    if not words:
+        sorted_txt = page.get_text("text", sort=True) or fallback_raw
+        flags = ["pdf_fallback_sorted_text"] if sorted_txt.strip() != fallback_raw.strip() else []
+        return sorted_txt, flags
+
+    # Detect non-monotonic PDF internal stream ordering (large backwards vertical jumps)
+    backwards_jumps = sum(
+        1 for prev_w, cur_w in zip(words, words[1:]) if float(cur_w[1]) < float(prev_w[1]) - 12.0
+    )
+
+    ws = sorted(words, key=lambda w: (float(w[1]), float(w[0])))
+    rows: list[list[tuple[Any, ...]]] = []
+    cur_row: list[tuple[Any, ...]] = [ws[0]]
+    row_anchor_y = float(ws[0][1])
+    for w in ws[1:]:
+        if abs(float(w[1]) - row_anchor_y) <= 4.5:
+            cur_row.append(w)
+        else:
+            rows.append(cur_row)
+            cur_row = [w]
+            row_anchor_y = float(w[1])
+    rows.append(cur_row)
+
+    out_lines: list[str] = []
+    for r in rows:
+        r.sort(key=lambda w: float(w[0]))
+        parts: list[str] = [str(r[0][4])]
+        for prev_w, nxt_w in zip(r, r[1:]):
+            gap = float(nxt_w[0]) - float(prev_w[2])
+            parts.append((" | " if gap > 12.0 else " ") + str(nxt_w[4]))
+        line_txt = "".join(parts).strip()
+        if line_txt:
+            out_lines.append(line_txt)
+
+    reconstructed = "\n".join(out_lines)
+    flags: list[str] = []
+    if backwards_jumps >= 2:
+        flags.append("pdf_stream_reading_order_repaired")
+    return (reconstructed if reconstructed.strip() else fallback_raw), flags
 
 
 def _extract_from_temp_file_sync(
@@ -147,6 +196,8 @@ def _extract_from_temp_file_sync(
         return rem
 
     page_texts: list[str] = []
+    raw_page_texts: list[str] = []
+    quality_flags: list[str] = []
     extraction_method = "none"
     page_count = 0
 
@@ -182,7 +233,12 @@ def _extract_from_temp_file_sync(
                     rem = _remaining_timeout()
                     native = page.get_text("text") or ""
                     if _is_usable_native_text(native):
+                        layout_text, page_flags = _extract_pdf_page_layout_text(page, native)
                         page_texts.append(native)
+                        raw_page_texts.append(layout_text)
+                        for flg in page_flags:
+                            if flg not in quality_flags:
+                                quality_flags.append(flg)
                         native_pages += 1
                     else:
                         pix = page.get_pixmap(dpi=PDF_DPI, colorspace=pymupdf.csGRAY)
@@ -194,6 +250,9 @@ def _extract_from_temp_file_sync(
                             settings=settings,
                         )
                         page_texts.append(ocr_text)
+                        raw_page_texts.append(ocr_text)
+                        if "ocr_extraction_used" not in quality_flags:
+                            quality_flags.append("ocr_extraction_used")
                         ocr_pages += 1
 
                 if ocr_pages == 0:
@@ -313,7 +372,10 @@ def _extract_from_temp_file_sync(
         raise InvalidDocumentError("OCR_PROCESSING_FAILED", "OCR extraction failed.") from exc
 
     combined = "\n\n".join(page_texts)
-    if len(combined) > settings.max_extracted_text_chars:
+    raw_combined = "\n\n".join(raw_page_texts) if raw_page_texts else combined
+    if fmt in ("jpg", "png", "tiff") and "ocr_extraction_used" not in quality_flags:
+        quality_flags.append("ocr_extraction_used")
+    if len(combined) > settings.max_extracted_text_chars or len(raw_combined) > settings.max_extracted_text_chars:
         raise PayloadTooLargeError(
             "EXTRACTED_TEXT_LIMIT_EXCEEDED",
             f"Extracted document text exceeds maximum {settings.max_extracted_text_chars:,} characters.",
@@ -332,7 +394,8 @@ def _extract_from_temp_file_sync(
         cleaned_text=cleaned,
         extraction_method=extraction_method,
         page_count=page_count,
-        raw_text=combined,
+        raw_text=raw_combined,
+        extraction_quality_flags=tuple(quality_flags),
     )
 
 

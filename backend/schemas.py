@@ -152,6 +152,7 @@ class ErrorResponse(BaseModel):
 
 
 MaskingModeLiteral = Literal["entity_replacement", "partial_masking", "complete_redaction"]
+DetectionProfileLiteral = Literal["hybrid_document_aware", "hybrid_default"]
 
 
 class PIIReadyResponse(BaseModel):
@@ -162,6 +163,9 @@ class PIIReadyResponse(BaseModel):
     integrity_verified: bool
     model_version: str | None = None
     detection_mode: str
+    available_detection_profiles: list[str] = Field(
+        default_factory=lambda: ["hybrid_document_aware", "hybrid_default", "neural_fallback"]
+    )
     device: Literal["cpu"] = "cpu"
     cpu_threads: int
     max_concurrent_pii: int
@@ -211,6 +215,10 @@ class PIIDetectRequest(BaseModel):
         default=True,
         description="Include Verhoeff-validated Aadhaar, cued PAN, and UPI_ID detection rules.",
     )
+    detection_profile: DetectionProfileLiteral = Field(
+        default="hybrid_document_aware",
+        description="Hybrid detector profile: hybrid_document_aware (default) or frozen hybrid_default.",
+    )
     use_neural_fallback: bool = Field(
         default=False,
         description="Bypass hybrid deterministic rules and use untouched DistilBERT neural predictions only.",
@@ -242,6 +250,7 @@ class PIIDetectResponse(BaseModel):
     supplemental_indian_pii_counts: dict[str, int]
     uncertain_detections: int = Field(ge=0)
     review_required: bool
+    review_reasons: list[str] = Field(default_factory=list)
     entities: list[DetectedEntityMetadataSchema]
     processing_time_ms: float = Field(ge=0.0)
     production_approved: bool = False
@@ -280,6 +289,10 @@ class PIIMaskRequest(BaseModel):
     include_indian_pii: bool = True
     preserve_subtype_placeholders: bool = True
     reviewed_spans: list[ReviewedSpanInput] | None = None
+    detection_profile: DetectionProfileLiteral = Field(
+        default="hybrid_document_aware",
+        description="Hybrid detector profile: hybrid_document_aware (default) or frozen hybrid_default.",
+    )
     use_neural_fallback: bool = False
 
 
@@ -313,6 +326,7 @@ class PIIMaskResponse(BaseModel):
     supplemental_indian_pii_counts: dict[str, int]
     uncertain_detections: int = Field(ge=0)
     review_required: bool
+    review_reasons: list[str] = Field(default_factory=list)
     entities_metadata: list[MaskedEntityMetadataSchema]
     processing_time_ms: float = Field(ge=0.0)
     production_approved: bool = False
@@ -349,6 +363,7 @@ class DocumentPIIMaskingSummary(BaseModel):
     supplemental_indian_pii_counts: dict[str, int]
     uncertain_detections: int = Field(ge=0)
     review_required: bool
+    review_reasons: list[str] = Field(default_factory=list)
     entities_metadata: list[MaskedEntityMetadataSchema]
     processing_time_ms: float = Field(ge=0.0)
     disclaimer: str
@@ -367,6 +382,8 @@ class DocumentProcessResponse(BaseModel):
     classification: DocumentClassificationSummary
     pii_masking: DocumentPIIMaskingSummary
     review_required: bool
+    manual_review_recommended: bool = True
+    review_reasons: list[str] = Field(default_factory=list)
     text_redaction_only: Literal[True] = True
     production_approved: bool = False
     processing_time_ms: float = Field(ge=0.0)

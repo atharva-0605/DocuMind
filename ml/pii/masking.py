@@ -333,6 +333,7 @@ def mask_sensitive_text(
     use_neural_fallback: bool = False,
     hybrid_config: HybridPIIConfig | None = None,
     skip_automated_detection: bool = False,
+    extra_review_reasons: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Detect and mask sensitive information in `text` without modifying input in place."""
     if not isinstance(text, str):
@@ -351,7 +352,19 @@ def mask_sensitive_text(
     # 1. Automated detection (unless caller explicitly runs manual-span-only mode)
     detected_canon: list[Mapping[str, Any]] = []
     detected_supp: list[Mapping[str, Any]] = []
-    detection_mode = "manual_only" if skip_automated_detection else ("neural_fallback" if use_neural_fallback else "hybrid_default")
+    detector_notes: list[str] = []
+    base_cfg = hybrid_config or HybridPIIConfig()
+    is_doc_aware = bool(
+        base_cfg.enable_contextual_field_rules or base_cfg.enable_conservative_fp_suppression
+    )
+    if skip_automated_detection:
+        detection_mode = "manual_only"
+    elif use_neural_fallback:
+        detection_mode = "neural_fallback"
+    elif is_doc_aware:
+        detection_mode = "hybrid_document_aware"
+    else:
+        detection_mode = "hybrid_default"
 
     if not skip_automated_detection and text.strip():
         try:
@@ -365,7 +378,6 @@ def mask_sensitive_text(
                         "Neural fallback requested without model/tokenizer or precomputed_neural_spans."
                     )
             else:
-                base_cfg = hybrid_config or HybridPIIConfig()
                 eff_cfg = (
                     base_cfg
                     if base_cfg.enable_indian_pii == include_indian_pii
@@ -381,6 +393,7 @@ def mask_sensitive_text(
                 detected_canon = det_out.get("entities", [])
                 if include_indian_pii:
                     detected_supp = det_out.get("supplemental_entities", [])
+                detector_notes = [str(n) for n in det_out.get("review_notes", []) if str(n)]
         except SpanValidationError:
             raise
         except Exception as exc:
@@ -465,6 +478,17 @@ def mask_sensitive_text(
     masked_text = "".join(parts)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    review_reasons: list[str] = []
+    if uncertain_count > 0:
+        review_reasons.append("uncertain_or_low_confidence_detections")
+    if use_neural_fallback:
+        review_reasons.append("neural_only_fallback_mode")
+    if mode == "partial_masking":
+        review_reasons.append("partial_masking_not_anonymization")
+    for note in list(detector_notes) + list(extra_review_reasons or ()):
+        if note and note not in review_reasons:
+            review_reasons.append(str(note))
+
     result: dict[str, Any] = {
         "masked_text": masked_text,
         "mode": mode,
@@ -474,7 +498,8 @@ def mask_sensitive_text(
         "entity_counts_by_category": dict(sorted(cat_counts.items())),
         "supplemental_indian_pii_counts": {k: int(indian_counts.get(k, 0)) for k in ("AADHAAR", "PAN", "UPI_ID")},
         "uncertain_detections": uncertain_count,
-        "review_required": bool(uncertain_count > 0 or use_neural_fallback or mode == "partial_masking"),
+        "review_required": bool(review_reasons),
+        "review_reasons": review_reasons,
         "processing_time_ms": elapsed_ms,
         "entities_metadata": entities_meta,
         "disclaimer": _build_disclaimer(mode),
@@ -521,6 +546,7 @@ class PIIMaskingService:
         preserve_subtype_placeholders: bool = True,
         reviewed_spans: Sequence[Mapping[str, Any]] | None = None,
         use_neural_fallback: bool = False,
+        extra_review_reasons: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Mask sensitive text reusing the cached DistilBERT model without reloading."""
         return mask_sensitive_text(
@@ -534,4 +560,5 @@ class PIIMaskingService:
             tokenizer=self._bundle.tokenizer,
             use_neural_fallback=use_neural_fallback,
             hybrid_config=self._hybrid_config,
+            extra_review_reasons=extra_review_reasons,
         )

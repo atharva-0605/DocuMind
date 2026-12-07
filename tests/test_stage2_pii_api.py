@@ -73,7 +73,12 @@ def test_pii_readiness_openapi_swagger_and_model_reuse() -> None:
         assert pj["ready"] is True
         assert pj["model_loaded"] is True
         assert pj["integrity_verified"] is True
-        assert pj["detection_mode"] == "hybrid_default"
+        assert pj["detection_mode"] == "hybrid_document_aware"
+        assert set(pj["available_detection_profiles"]) == {
+            "hybrid_document_aware",
+            "hybrid_default",
+            "neural_fallback",
+        }
         assert pj["device"] == "cpu"
         assert pj["cpu_threads"] == 2
         assert pj["max_concurrent_pii"] == 1
@@ -132,8 +137,15 @@ def test_pii_detect_and_mask_modes_selective_indian_reviewed_and_privacy(
             assert det.status_code == 200
             assert det.headers.get("cache-control") == "no-store"
             dj = det.json()
-            assert dj["detection_mode"] == "hybrid_default"
+            assert dj["detection_mode"] == "hybrid_document_aware"
             assert dj["total_detected_entities"] >= 5
+
+            det_legacy = client.post(
+                "/api/v1/pii/detect",
+                json={"text": fictional_text, "detection_profile": "hybrid_default"},
+            )
+            assert det_legacy.status_code == 200
+            assert det_legacy.json()["detection_mode"] == "hybrid_default"
             assert dj["supplemental_indian_pii_counts"] == {"AADHAAR": 1, "PAN": 1, "UPI_ID": 1}
             assert dj["production_approved"] is False
             _assert_required_warnings_present(dj["pii_warnings"])
