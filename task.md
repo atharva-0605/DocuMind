@@ -22,10 +22,10 @@
 - [x] Phase 2.2: Dataset acquisition and organization.
 - [x] Phase 2.3: Data preprocessing, tokenization and label alignment.
 - [x] Phase 2.4: Baseline development and DistilBERT fine-tuning *(PARTIAL GO — Colab FP32 full DistilBERT imported & verified locally: `92.59%` micro-F1, `11/14` targets passed, `87` tests passing; `PERSON`/`EMAIL`/`PASSPORT` recall gaps & independent Phase 2.5 test pending)*.
-- [ ] Phase 2.5: Model evaluation and reliability improvement.
+- [x] Phase 2.5: Model evaluation and reliability improvement *(PARTIAL GO — `hybrid_default` selected across all 4 frozen independent test partitions (`6,214` docs): `93.35%` in-domain, `80.85%` template-heldout, `59.21%` exact / `83.89%` partial source-heldout, `34.35%` canonical / `100%` UPI Indian stress; synthetic & unseen-domain limits remain)*.
   - [x] Phase 2.5.1: Detailed validation error analysis *(GO — exact CPU FP32 reproduction `0.925892` micro-F1 `0.0` delta, 9-entity & taxonomy reconciliation, source/window/confidence/baseline diagnostics & P0–Deferred plan complete)*.
   - [x] Phase 2.5.2: Essential reliability improvements *(GO — selective hybrid EMAIL boundary repair `+4.36 pp` F1, Luhn+IIN CREDIT_CARD `+5.32 pp` F1, IBAN mod-97, Verhoeff Aadhaar/PAN/UPI support, `0.34 ms/doc` overhead, harmful merges/unconstrained regexes rejected)*.
-  - [ ] Phase 2.5.3: Independent evaluation and final closure.
+  - [x] Phase 2.5.3: Independent evaluation and final closure *(PARTIAL GO — single-pass 6,214-doc evaluation confirms `hybrid_default` over original neural on all 4 partitions & acceptance criteria with `1.39 ms/doc` overhead; ready for Phase 2.6 masking/redaction)*.
 - [ ] Phase 2.6: Sensitive information masking and redaction.
 - [ ] Phase 2.7: FastAPI integration, testing and documentation.
 
