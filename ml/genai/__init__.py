@@ -46,6 +46,19 @@ from ml.genai.schemas import (
     ResumeExtraction,
     ResumeProjectItem,
 )
+from ml.genai.summarizer import (
+    DocumentSummaryResponse,
+    DocumentSummaryService,
+    GeminiSummaryOutput,
+    PreparedSummaryPayload,
+    authorize_summary_payload,
+    prepare_summary_payload,
+)
+from ml.genai.validator import (
+    DocumentValidationResponse,
+    DocumentValidationService,
+    ValidationCheck,
+)
 
 __all__ = [
     "CANONICAL_SEMANTIC_LABELS",
@@ -53,6 +66,10 @@ __all__ = [
     "DEFAULT_GENAI_TIMEOUT_SECONDS",
     "DocumentExtractionResponse",
     "DocumentExtractionService",
+    "DocumentSummaryResponse",
+    "DocumentSummaryService",
+    "DocumentValidationResponse",
+    "DocumentValidationService",
     "EXTRACTION_SCHEMA_BY_CLASS",
     "EvidenceQuote",
     "ExternalTransmissionAuthorization",
@@ -61,6 +78,7 @@ __all__ = [
     "GeminiInvocationError",
     "GeminiSemanticOutput",
     "GeminiStructuredClient",
+    "GeminiSummaryOutput",
     "GenAIConfigurationError",
     "GenAIDisabledError",
     "GenAISettings",
@@ -68,6 +86,7 @@ __all__ = [
     "InvoiceLineItem",
     "LetterExtraction",
     "PreparedExternalText",
+    "PreparedSummaryPayload",
     "PrivacyAuthorizationError",
     "PrivacyPreparationError",
     "ReceiptExtraction",
@@ -78,8 +97,11 @@ __all__ = [
     "ResumeProjectItem",
     "SemanticClassificationService",
     "SemanticFallbackResult",
+    "ValidationCheck",
     "authorize_external_payload",
+    "authorize_summary_payload",
     "disable_external_tracing_env",
+    "prepare_summary_payload",
     "prepare_text_for_external_genai",
     "resolve_genai_settings",
     "sanitize_external_references",
