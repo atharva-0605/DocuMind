@@ -59,11 +59,23 @@ from ml.genai.validator import (
     DocumentValidationService,
     ValidationCheck,
 )
+from ml.genai.workflow import (
+    DocumentAnalysisResponse,
+    DocumentAnalysisService,
+    WorkflowPIIMaskingResult,
+    WorkflowPrivacyReviewStatus,
+    WorkflowProcessingTimes,
+    WorkflowSemanticClassification,
+    WorkflowStage1Classification,
+    WorkflowState,
+)
 
 __all__ = [
     "CANONICAL_SEMANTIC_LABELS",
     "DEFAULT_GEMINI_MODEL",
     "DEFAULT_GENAI_TIMEOUT_SECONDS",
+    "DocumentAnalysisResponse",
+    "DocumentAnalysisService",
     "DocumentExtractionResponse",
     "DocumentExtractionService",
     "DocumentSummaryResponse",
@@ -98,6 +110,12 @@ __all__ = [
     "SemanticClassificationService",
     "SemanticFallbackResult",
     "ValidationCheck",
+    "WorkflowPIIMaskingResult",
+    "WorkflowPrivacyReviewStatus",
+    "WorkflowProcessingTimes",
+    "WorkflowSemanticClassification",
+    "WorkflowStage1Classification",
+    "WorkflowState",
     "authorize_external_payload",
     "authorize_summary_payload",
     "disable_external_tracing_env",

@@ -1027,8 +1027,8 @@ def _validate_form(fields: Mapping[str, Any]) -> list[ValidationCheck]:
             ValidationCheck(
                 check_id="form_required_fields_complete",
                 field="required_missing_fields",
-                status="failed",
-                severity="error",
+                status="warning",
+                severity="warning",
                 message=f"Explicitly required form field(s) missing: {', '.join(req_missing)}.",
                 observed_value=", ".join(req_missing),
             )

@@ -242,6 +242,7 @@ def test_receipt_resume_letter_form_and_unknown_validation_cases() -> None:
     assert res_letter_bad.validation_status == "inconsistent"
 
     # Case 9: Form with missing required field AND correctly masked field (masked NOT treated as missing!)
+    # Phase 3.4 status rule: missing required fields alone -> incomplete (not inconsistent)
     res_form = val_svc.validate(
         _mk_extraction(
             "Form",
@@ -255,9 +256,30 @@ def test_receipt_resume_letter_form_and_unknown_validation_cases() -> None:
             },
         )
     )
-    assert res_form.validation_status == "inconsistent"
+    assert res_form.validation_status == "incomplete"
     assert any(c.field == "Applicant Name" and c.status == "passed" for c in res_form.validation_checks)
-    assert any(c.field == "required_missing_fields" and c.status == "failed" for c in res_form.validation_checks)
+    assert any(c.field == "required_missing_fields" and c.status == "warning" for c in res_form.validation_checks)
+    assert any("Annual Income" in msg for msg in res_form.issues)
+
+    # Case 9b: Form with both missing required field AND contradicted evidence -> retains both findings & returns inconsistent
+    res_form_both = val_svc.validate(
+        _mk_extraction(
+            "Form",
+            {
+                "form_title": "Application Form",
+                "fields": [
+                    {"label": "Applicant Name", "value": "[PERSON]", "required": True, "status": "masked"},
+                    {"label": "Annual Income", "value": None, "required": True, "status": "missing"},
+                ],
+                "required_missing_fields": ["Annual Income"],
+            },
+            evidence=[{"field_name": "form_title", "evidence_quote": "Totally Nonexistent Title Quote"}],
+        ),
+        authorized_text="Form Header: Account Update Request\nApplicant Name: [PERSON]",
+    )
+    assert res_form_both.validation_status == "inconsistent"
+    assert any(c.field == "required_missing_fields" and c.status == "warning" for c in res_form_both.validation_checks)
+    assert res_form_both.checks_failed >= 1
 
     # Case 10: Unsupported / Unknown document
     res_unk = val_svc.validate(_mk_extraction("Unknown", {}))
