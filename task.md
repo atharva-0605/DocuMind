@@ -23,12 +23,9 @@
 - [x] Phase 2.3: Data preprocessing, tokenization and label alignment.
 - [x] Phase 2.4: Baseline development and DistilBERT fine-tuning *(PARTIAL GO — Colab FP32 full DistilBERT imported & verified locally: `92.59%` micro-F1, `11/14` targets passed, `87` tests passing; `PERSON`/`EMAIL`/`PASSPORT` recall gaps & independent Phase 2.5 test pending)*.
 - [ ] Phase 2.5: Model evaluation and reliability improvement.
-  - [x] Phase 2.5.1: Detailed validation error analysis *(GO — exact CPU FP32 reproduction `0.925892` micro-F1 `0.0` delta, 9-entity & taxonomy reconciliation `14,505 = 11,232 TP + 1,121 FP + 2,152 unscorable`, source/window/confidence/baseline diagnostics & P0–Deferred plan complete)*.
-  - [ ] Phase 2.5.2: Hybrid PII detection and Indian PII support.
-  - [ ] Phase 2.5.3: Long-document, BIO decoding and OCR robustness.
-  - [ ] Phase 2.5.4: Confidence calibration and final candidate selection.
-  - [ ] Phase 2.5.5: Independent held-out test evaluation.
-  - [ ] Phase 2.5.6: Final reliability verification and closure.
+  - [x] Phase 2.5.1: Detailed validation error analysis *(GO — exact CPU FP32 reproduction `0.925892` micro-F1 `0.0` delta, 9-entity & taxonomy reconciliation, source/window/confidence/baseline diagnostics & P0–Deferred plan complete)*.
+  - [x] Phase 2.5.2: Essential reliability improvements *(GO — selective hybrid EMAIL boundary repair `+4.36 pp` F1, Luhn+IIN CREDIT_CARD `+5.32 pp` F1, IBAN mod-97, Verhoeff Aadhaar/PAN/UPI support, `0.34 ms/doc` overhead, harmful merges/unconstrained regexes rejected)*.
+  - [ ] Phase 2.5.3: Independent evaluation and final closure.
 - [ ] Phase 2.6: Sensitive information masking and redaction.
 - [ ] Phase 2.7: FastAPI integration, testing and documentation.
 
