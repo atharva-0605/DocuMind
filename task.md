@@ -26,7 +26,7 @@
   - [x] Phase 2.5.1: Detailed validation error analysis *(GO — exact CPU FP32 reproduction `0.925892` micro-F1 `0.0` delta, 9-entity & taxonomy reconciliation, source/window/confidence/baseline diagnostics & P0–Deferred plan complete)*.
   - [x] Phase 2.5.2: Essential reliability improvements *(GO — selective hybrid EMAIL boundary repair `+4.36 pp` F1, Luhn+IIN CREDIT_CARD `+5.32 pp` F1, IBAN mod-97, Verhoeff Aadhaar/PAN/UPI support, `0.34 ms/doc` overhead, harmful merges/unconstrained regexes rejected)*.
   - [x] Phase 2.5.3: Independent evaluation and final closure *(PARTIAL GO — single-pass 6,214-doc evaluation confirms `hybrid_default` over original neural on all 4 partitions & acceptance criteria with `1.39 ms/doc` overhead; ready for Phase 2.6 masking/redaction)*.
-- [ ] Phase 2.6: Sensitive information masking and redaction.
+- [x] Phase 2.6: Sensitive information masking and redaction *(GO — implemented [masking.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/pii/masking.py) supporting `entity_replacement`, `partial_masking`, and `complete_redaction` across all 9 canonical categories + `AADHAAR`/`PAN`/`UPI_ID`, selective category filtering, `reviewed_spans` corrections, uncertain-span default masking, singleton model caching, neural fallback, and privacy-safe metadata; verified with 6 unit/smoke tests and local CPU smoke runs in 85–140 ms; see [docs/stage2_phase_2_6_masking.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/stage2_phase_2_6_masking.md))*.
 - [ ] Phase 2.7: FastAPI integration, testing and documentation.
 
 ## Stage 3 — Generative AI
