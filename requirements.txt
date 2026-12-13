@@ -50,3 +50,10 @@ pgvector==0.5.1
 # Stage 5, Phases 5.2 & 5.3 (LangGraph Workflow Orchestration & Bounded Google ADK Intent Integration)
 langgraph==1.2.25
 google-adk==2.16.0
+
+# Stage 6, Phase 6.1 (Premium Streamlit Frontend Foundation)
+streamlit==1.68.0
+plotly==7.2.0
+
+# Stage 6, Phase 6.2 (Argon2id Password Hashing & Persistent Auth)
+argon2-cffi==25.1.0

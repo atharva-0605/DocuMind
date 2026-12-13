@@ -17,9 +17,11 @@ from backend.dependencies import (
     get_genai_semaphore,
     get_genai_workflow_service,
     get_ocr_semaphore,
+    get_optional_auth_session,
     get_pii_semaphore,
     get_request_id,
 )
+from backend.services.auth_service import AuthenticatedSession
 from backend.routes.classification import _parse_bounded_multipart
 from backend.schemas import (
     AuthorizeWorkflowRequest,
@@ -135,6 +137,7 @@ def genai_readiness_check(
 async def start_document_analysis(
     request: Request,
     response: Response,
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     genai_service: GenAIWorkflowService = Depends(get_genai_workflow_service),
@@ -182,6 +185,7 @@ async def start_document_analysis(
         api_request_id=request_id,
         ocr_semaphore=ocr_semaphore,
         pii_semaphore=pii_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -201,6 +205,7 @@ def get_workflow_status(
         alias="X-Workflow-Token",
         description="Scoped token returned once by POST /api/v1/analysis/start.",
     ),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     genai_service: GenAIWorkflowService = Depends(get_genai_workflow_service),
 ) -> WorkflowStatusResponse:
@@ -209,6 +214,7 @@ def get_workflow_status(
         workflow_id=workflow_id,
         workflow_token=x_workflow_token,
         api_request_id=request_id,
+        auth_session=auth_session,
     )
 
 
@@ -231,6 +237,7 @@ def review_checkpoint_payload(
         alias="X-Workflow-Token",
         description="Scoped token returned once by POST /api/v1/analysis/start.",
     ),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     genai_service: GenAIWorkflowService = Depends(get_genai_workflow_service),
 ) -> WorkflowReviewPayloadResponse:
@@ -239,6 +246,7 @@ def review_checkpoint_payload(
         workflow_id=workflow_id,
         workflow_token=x_workflow_token,
         api_request_id=request_id,
+        auth_session=auth_session,
     )
 
 
@@ -275,6 +283,7 @@ async def authorize_workflow_checkpoint(
         alias="X-Workflow-Token",
         description="Scoped token returned once by POST /api/v1/analysis/start.",
     ),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     genai_service: GenAIWorkflowService = Depends(get_genai_workflow_service),
     genai_semaphore: asyncio.Semaphore = Depends(get_genai_semaphore),
@@ -287,6 +296,7 @@ async def authorize_workflow_checkpoint(
         body=body,
         api_request_id=request_id,
         genai_semaphore=genai_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -322,6 +332,7 @@ async def confirm_workflow_classification(
         alias="X-Workflow-Token",
         description="Scoped token returned once by POST /api/v1/analysis/start.",
     ),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     genai_service: GenAIWorkflowService = Depends(get_genai_workflow_service),
     genai_semaphore: asyncio.Semaphore = Depends(get_genai_semaphore),
@@ -334,6 +345,7 @@ async def confirm_workflow_classification(
         body=body,
         api_request_id=request_id,
         genai_semaphore=genai_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -356,6 +368,7 @@ def delete_workflow_session(
         alias="X-Workflow-Token",
         description="Scoped token returned once by POST /api/v1/analysis/start.",
     ),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     genai_service: GenAIWorkflowService = Depends(get_genai_workflow_service),
 ) -> WorkflowDeleteResponse:
@@ -364,4 +377,5 @@ def delete_workflow_session(
         workflow_id=workflow_id,
         workflow_token=x_workflow_token,
         api_request_id=request_id,
+        auth_session=auth_session,
     )

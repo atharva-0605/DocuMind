@@ -624,6 +624,10 @@ async def process_uploaded_document(
         review_status=_resolve_review_status(accepted, manual_review_cls),
         model_version=str(pred["model_version"]),
         confidence_disclaimer=CONFIDENCE_DISCLAIMER,
+        structural_conflict_detected=bool(pred.get("structural_conflict_detected", False)),
+        conflicting_evidence=list(pred.get("conflicting_evidence") or []),
+        structural_advisory_note=pred.get("structural_advisory_note"),
+        structural_assessment=pred.get("structural_assessment"),
     )
 
     # 4-5. Stage 2 PII detection + masking on ORIGINAL raw_text inside bounded CPU worker
@@ -696,6 +700,8 @@ async def process_uploaded_document(
         review_reasons=doc_review_reasons,
         text_redaction_only=True,
         production_approved=False,
+        extraction_quality_flags=list(extracted.extraction_quality_flags),
+        ocr_quality_report=extracted.ocr_quality_report,
         processing_time_ms=total_ms,
         classification_time_ms=cls_ms,
         pii_processing_time_ms=float(mask_out["processing_time_ms"]),

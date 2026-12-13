@@ -130,7 +130,7 @@ def isolated_rag_app_env() -> Iterator[tuple[Any, _FakeStructuredChatModel, str]
         )
 
     fake_llm = _FakeStructuredChatModel(_qa_handler)
-    app = create_app(Settings())
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
 
     try:
         with TestClient(app) as client:
@@ -168,7 +168,7 @@ def _create_session(client: TestClient, *, ttl_seconds: float | None = None) -> 
 
 def test_rag_disabled_by_default_and_stage1_to_3_intact() -> None:
     """With RAG_ENABLED=false, /rag/ready reports disabled cleanly and Stage 1-3 remain ready."""
-    app = create_app(Settings())
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         r_s1 = client.get("/api/v1/ready")
         r_s2 = client.get("/api/v1/pii/ready")
@@ -192,7 +192,7 @@ def test_rag_disabled_by_default_and_stage1_to_3_intact() -> None:
 
 def test_rag_postgres_unavailable_does_not_break_stage1_to_3() -> None:
     """Unreachable PostgreSQL returns HTTP 503 on RAG routes while Stage 1-3 stay healthy."""
-    app = create_app(Settings())
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         bad_cfg = RAGSettings(
             _env_file=None,

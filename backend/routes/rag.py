@@ -16,11 +16,13 @@ from backend.dependencies import (
     get_app_settings,
     get_genai_semaphore,
     get_ocr_semaphore,
+    get_optional_auth_session,
     get_pii_semaphore,
     get_rag_api_service,
     get_rag_semaphore,
     get_request_id,
 )
+from backend.services.auth_service import AuthenticatedSession
 from backend.routes.classification import _parse_bounded_multipart
 from backend.schemas import (
     ErrorResponse,
@@ -145,6 +147,7 @@ async def upload_rag_document(
     response: Response,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
@@ -196,6 +199,7 @@ async def upload_rag_document(
         ocr_semaphore=ocr_semaphore,
         pii_semaphore=pii_semaphore,
         rag_semaphore=rag_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -210,6 +214,7 @@ async def list_rag_documents(
     response: Response,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
     rag_semaphore: asyncio.Semaphore = Depends(get_rag_semaphore),
@@ -221,6 +226,7 @@ async def list_rag_documents(
         session_token=x_rag_session_token,
         api_request_id=request_id,
         rag_semaphore=rag_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -236,6 +242,7 @@ async def get_rag_document(
     response: Response,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
     rag_semaphore: asyncio.Semaphore = Depends(get_rag_semaphore),
@@ -248,6 +255,7 @@ async def get_rag_document(
         session_token=x_rag_session_token,
         api_request_id=request_id,
         rag_semaphore=rag_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -263,6 +271,7 @@ async def delete_rag_document(
     response: Response,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
     rag_semaphore: asyncio.Semaphore = Depends(get_rag_semaphore),
@@ -275,6 +284,7 @@ async def delete_rag_document(
         session_token=x_rag_session_token,
         api_request_id=request_id,
         rag_semaphore=rag_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -290,6 +300,7 @@ async def search_rag_documents(
     body: RAGSearchRequest,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
     rag_semaphore: asyncio.Semaphore = Depends(get_rag_semaphore),
@@ -302,6 +313,7 @@ async def search_rag_documents(
         session_token=x_rag_session_token,
         api_request_id=request_id,
         rag_semaphore=rag_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -322,6 +334,7 @@ async def prepare_rag_qa(
     body: RAGQAPrepareRequest,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
     pii_semaphore: asyncio.Semaphore = Depends(get_pii_semaphore),
@@ -336,6 +349,7 @@ async def prepare_rag_qa(
         api_request_id=request_id,
         pii_semaphore=pii_semaphore,
         rag_semaphore=rag_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -357,6 +371,7 @@ async def authorize_rag_qa(
     body: RAGQAAuthorizeRequest,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
     genai_semaphore: asyncio.Semaphore = Depends(get_genai_semaphore),
@@ -370,6 +385,7 @@ async def authorize_rag_qa(
         session_token=x_rag_session_token,
         api_request_id=request_id,
         genai_semaphore=genai_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -385,6 +401,7 @@ def cancel_rag_qa(
     response: Response,
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     rag_service: RAGAPIService = Depends(get_rag_api_service),
 ) -> RAGQACancelResponse:
@@ -394,4 +411,5 @@ def cancel_rag_qa(
         session_id=x_rag_session_id,
         session_token=x_rag_session_token,
         api_request_id=request_id,
+        auth_session=auth_session,
     )

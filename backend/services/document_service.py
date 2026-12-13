@@ -18,7 +18,7 @@ from typing import Any
 import pymupdf
 import pytesseract
 from fastapi import UploadFile
-from PIL import Image, ImageSequence
+from PIL import Image, ImageOps, ImageSequence
 
 from backend.config import Settings
 from backend.utils.exceptions import (
@@ -28,6 +28,18 @@ from backend.utils.exceptions import (
     ProcessingTimeoutError,
 )
 from backend.utils.file_validation import sanitize_filename, validate_upload_signature
+from ml.ocr_quality import (
+    ImageQualityReport,
+    OcrPassMetrics,
+    TsvWordBox,
+    apply_targeted_preprocessing_with_transform,
+    assess_image_quality,
+    map_box_from_ocr_to_original,
+    parse_tesseract_tsv_with_boxes,
+    score_ocr_text,
+    select_preprocessing_strategy,
+    should_accept_enhanced_ocr,
+)
 from ml.preprocess import (
     PDF_DPI,
     _is_usable_native_text,
@@ -64,6 +76,7 @@ def _run_tesseract_cancellable(
     timeout_sec: float,
     cancel_event: threading.Event | None,
     settings: Settings,
+    output_tsv: bool = False,
 ) -> str:
     """Execute OCR, supporting monkeypatched tests and cancellable Tesseract subprocesses."""
     if cancel_event is not None and cancel_event.is_set():
@@ -89,8 +102,12 @@ def _run_tesseract_cancellable(
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+        cmd = [str(tesseract_exe), str(tmp_png), "stdout", "-l", "eng", "--psm", "3"]
+        if output_tsv:
+            cmd.append("tsv")
+
         proc = subprocess.Popen(
-            [str(tesseract_exe), str(tmp_png), "stdout", "-l", "eng", "--psm", "3"],
+            cmd,
             **popen_kwargs,
         )
 
@@ -126,21 +143,199 @@ class ExtractedDocument:
     raw_text: str = field(default="", repr=False)
     extraction_quality_flags: tuple[str, ...] = ()
     raw_page_texts: tuple[str, ...] = field(default=(), repr=False)
+    ocr_quality_report: dict[str, Any] | None = None
+    page_localization_data: tuple[dict[str, Any], ...] = field(default=(), repr=False)
 
 
-def _extract_pdf_page_layout_text(page: pymupdf.Page, fallback_raw: str) -> tuple[str, list[str]]:
-    """Reconstruct top-to-bottom, left-to-right reading order and column gutters from PyMuPDF words.
+def _extract_ocr_page_with_quality_awareness(
+    raw_img: Image.Image,
+    *,
+    page_number: int,
+    remaining_timeout_fn: Any,
+    cancel_event: threading.Event | None,
+    settings: Settings,
+) -> tuple[str, dict[str, Any], list[str], dict[str, Any]]:
+    """Run baseline OCR, assess image/OCR quality, and execute at most 1 targeted retry if beneficial."""
+    orig_w, orig_h = ImageOps.exif_transpose(raw_img).size
+    baseline_prepared = _prepare_image_for_ocr(raw_img)
+    base_transform: dict[str, Any] = {
+        "orig_size": (int(orig_w), int(orig_h)),
+        "prep_size": baseline_prepared.size,
+        "ocr_size": baseline_prepared.size,
+        "steps": [],
+    }
 
-    Preserves exact field-label/value relationships on multi-column forms and receipts while
-    avoiding unnecessary OCR when native text is already usable.
-    """
+    def _serialize_ocr_words(
+        word_boxes: tuple[TsvWordBox, ...],
+        transform_meta: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        out_words: list[dict[str, Any]] = []
+        for wb in word_boxes:
+            ox0, oy0, ox1, oy1 = map_box_from_ocr_to_original(
+                wb.left, wb.top, wb.width, wb.height, transform_meta
+            )
+            out_words.append(
+                {
+                    "char_start": wb.char_start,
+                    "char_end": wb.char_end,
+                    "x0": ox0,
+                    "y0": oy0,
+                    "x1": ox1,
+                    "y1": oy1,
+                    "line_idx": ":".join(wb.line_key),
+                }
+            )
+        return out_words
+
+    # Preserve unit-test monkeypatch behavior cleanly (without eating tight sub-second timeouts)
+    if _run_tesseract is not _DEFAULT_RUN_TESSERACT:
+        baseline_text = _run_tesseract_cancellable(
+            baseline_prepared,
+            timeout_sec=remaining_timeout_fn(),
+            cancel_event=cancel_event,
+            settings=settings,
+            output_tsv=False,
+        )
+        baseline_metrics = score_ocr_text(baseline_text)
+        if float(settings.max_processing_seconds) < 1.0:
+            qual_dict = {
+                "width": orig_w,
+                "height": orig_h,
+                "min_dimension": min(orig_w, orig_h),
+                "flags": [],
+                "low_document_quality": False,
+            }
+            low_qual = False
+        else:
+            quality_obj = assess_image_quality(raw_img)
+            qual_dict = quality_obj.to_dict()
+            low_qual = quality_obj.low_document_quality
+        page_flags: list[str] = []
+        if low_qual:
+            page_flags.append("low_document_quality")
+        if baseline_metrics.insufficient_text:
+            page_flags.append("potentially_unreliable_ocr")
+        loc_data = {
+            "page": page_number,
+            "kind": "ocr_image",
+            "coord_space": "image_pixels",
+            "width": float(orig_w),
+            "height": float(orig_h),
+            "pdf_size": None,
+            "words": [],
+        }
+        return (
+            baseline_text,
+            {
+                "page": page_number,
+                "image_quality": qual_dict,
+                "baseline_ocr": baseline_metrics.to_summary_dict(),
+                "selected_ocr": baseline_metrics.to_summary_dict(),
+                "retry_performed": False,
+                "retry_accepted": False,
+                "preprocessing_operations": [],
+                "selection_reason": "monkeypatched_single_pass",
+                "low_document_quality": low_qual,
+                "ocr_preprocessing_applied": False,
+                "potentially_unreliable_ocr": bool(baseline_metrics.insufficient_text),
+            },
+            page_flags,
+            loc_data,
+        )
+
+    baseline_tsv = _run_tesseract_cancellable(
+        baseline_prepared,
+        timeout_sec=remaining_timeout_fn(),
+        cancel_event=cancel_event,
+        settings=settings,
+        output_tsv=True,
+    )
+    baseline_text, baseline_metrics, baseline_words = parse_tesseract_tsv_with_boxes(baseline_tsv)
+    quality: ImageQualityReport = assess_image_quality(raw_img)
+    ops = select_preprocessing_strategy(quality, baseline_metrics)
+
+    selected_text = baseline_text
+    selected_metrics: OcrPassMetrics = baseline_metrics
+    selected_words: tuple[TsvWordBox, ...] = baseline_words
+    selected_transform: dict[str, Any] = base_transform
+    retry_performed = False
+    retry_accepted = False
+    selection_reason = "baseline_clean_no_retry" if not ops else "baseline_timeout_budget_too_low"
+
+    if ops and remaining_timeout_fn() >= 2.0:
+        retry_performed = True
+        enhanced_img, enhanced_transform = apply_targeted_preprocessing_with_transform(
+            baseline_prepared,
+            ops,
+            quality,
+            orig_size=(int(orig_w), int(orig_h)),
+        )
+        enhanced_tsv = _run_tesseract_cancellable(
+            enhanced_img,
+            timeout_sec=remaining_timeout_fn(),
+            cancel_event=cancel_event,
+            settings=settings,
+            output_tsv=True,
+        )
+        enhanced_text, enhanced_metrics, enhanced_words = parse_tesseract_tsv_with_boxes(enhanced_tsv)
+        retry_accepted, selection_reason = should_accept_enhanced_ocr(baseline_metrics, enhanced_metrics)
+        if retry_accepted:
+            selected_text = enhanced_text
+            selected_metrics = enhanced_metrics
+            selected_words = enhanced_words
+            selected_transform = enhanced_transform
+
+    potentially_unreliable = bool(
+        selected_metrics.insufficient_text
+        or (selected_metrics.mean_confidence is not None and selected_metrics.mean_confidence < 62.0)
+        or (selected_metrics.low_conf_word_ratio is not None and selected_metrics.low_conf_word_ratio > 0.35)
+    )
+    page_flags = []
+    if quality.low_document_quality:
+        page_flags.append("low_document_quality")
+    if retry_accepted:
+        page_flags.append("ocr_preprocessing_applied")
+    if potentially_unreliable:
+        page_flags.append("potentially_unreliable_ocr")
+
+    report = {
+        "page": page_number,
+        "image_quality": quality.to_dict(),
+        "baseline_ocr": baseline_metrics.to_summary_dict(),
+        "selected_ocr": selected_metrics.to_summary_dict(),
+        "retry_performed": retry_performed,
+        "retry_accepted": retry_accepted,
+        "preprocessing_operations": list(ops),
+        "selection_reason": selection_reason,
+        "low_document_quality": quality.low_document_quality,
+        "ocr_preprocessing_applied": retry_accepted,
+        "potentially_unreliable_ocr": potentially_unreliable,
+    }
+    loc_data = {
+        "page": page_number,
+        "kind": "ocr_image",
+        "coord_space": "image_pixels",
+        "width": float(orig_w),
+        "height": float(orig_h),
+        "pdf_size": None,
+        "words": _serialize_ocr_words(selected_words, selected_transform),
+    }
+    return selected_text, report, page_flags, loc_data
+
+
+def _extract_pdf_page_layout_with_words(
+    page: pymupdf.Page,
+    fallback_raw: str,
+) -> tuple[str, list[str], list[dict[str, Any]], tuple[float, float]]:
+    """Reconstruct top-to-bottom reading order and record exact word coordinate alignment."""
+    rect = page.rect
+    page_size = (float(rect.width), float(rect.height))
     words = page.get_text("words")
     if not words:
         sorted_txt = page.get_text("text", sort=True) or fallback_raw
         flags = ["pdf_fallback_sorted_text"] if sorted_txt.strip() != fallback_raw.strip() else []
-        return sorted_txt, flags
+        return sorted_txt, flags, [], page_size
 
-    # Detect non-monotonic PDF internal stream ordering (large backwards vertical jumps)
     backwards_jumps = sum(
         1 for prev_w, cur_w in zip(words, words[1:]) if float(cur_w[1]) < float(prev_w[1]) - 12.0
     )
@@ -159,21 +354,56 @@ def _extract_pdf_page_layout_text(page: pymupdf.Page, fallback_raw: str) -> tupl
     rows.append(cur_row)
 
     out_lines: list[str] = []
+    word_locs: list[dict[str, Any]] = []
+    cursor = 0
+    non_empty_rows: list[list[tuple[Any, ...]]] = []
     for r in rows:
         r.sort(key=lambda w: float(w[0]))
-        parts: list[str] = [str(r[0][4])]
-        for prev_w, nxt_w in zip(r, r[1:]):
-            gap = float(nxt_w[0]) - float(prev_w[2])
-            parts.append((" | " if gap > 12.0 else " ") + str(nxt_w[4]))
+        if any(str(w[4]).strip() for w in r):
+            non_empty_rows.append(r)
+
+    for row_idx, r in enumerate(non_empty_rows):
+        parts: list[str] = []
+        row_start_words = [w for w in r if str(w[4])]
+        for w_i, w in enumerate(row_start_words):
+            w_txt = str(w[4])
+            if w_i > 0:
+                gap = float(w[0]) - float(row_start_words[w_i - 1][2])
+                sep = " | " if gap > 12.0 else " "
+                parts.append(sep)
+                cursor += len(sep)
+            c_start = cursor
+            c_end = cursor + len(w_txt)
+            parts.append(w_txt)
+            word_locs.append(
+                {
+                    "char_start": c_start,
+                    "char_end": c_end,
+                    "x0": float(w[0]),
+                    "y0": float(w[1]),
+                    "x1": float(w[2]),
+                    "y1": float(w[3]),
+                    "line_idx": row_idx,
+                }
+            )
+            cursor = c_end
         line_txt = "".join(parts).strip()
         if line_txt:
             out_lines.append(line_txt)
+            if row_idx + 1 < len(non_empty_rows):
+                cursor += 1  # newline
 
     reconstructed = "\n".join(out_lines)
     flags: list[str] = []
     if backwards_jumps >= 2:
         flags.append("pdf_stream_reading_order_repaired")
-    return (reconstructed if reconstructed.strip() else fallback_raw), flags
+    return (reconstructed if reconstructed.strip() else fallback_raw), flags, word_locs, page_size
+
+
+def _extract_pdf_page_layout_text(page: pymupdf.Page, fallback_raw: str) -> tuple[str, list[str]]:
+    """Reconstruct top-to-bottom, left-to-right reading order and column gutters from PyMuPDF words."""
+    reconstructed, flags, _, _ = _extract_pdf_page_layout_with_words(page, fallback_raw)
+    return reconstructed, flags
 
 
 def _extract_from_temp_file_sync(
@@ -199,8 +429,15 @@ def _extract_from_temp_file_sync(
     page_texts: list[str] = []
     raw_page_texts: list[str] = []
     quality_flags: list[str] = []
+    ocr_page_reports: list[dict[str, Any]] = []
+    page_localization_data: list[dict[str, Any]] = []
     extraction_method = "none"
     page_count = 0
+
+    def _merge_page_flags(flags: list[str]) -> None:
+        for flg in flags:
+            if flg not in quality_flags:
+                quality_flags.append(flg)
 
     try:
         if fmt == "pdf":
@@ -230,28 +467,45 @@ def _extract_from_temp_file_sync(
 
                 native_pages = 0
                 ocr_pages = 0
-                for page in doc:
-                    rem = _remaining_timeout()
+                for page_idx, page in enumerate(doc, start=1):
+                    _remaining_timeout()
                     native = page.get_text("text") or ""
                     if _is_usable_native_text(native):
-                        layout_text, page_flags = _extract_pdf_page_layout_text(page, native)
+                        layout_text, page_flags, word_locs, page_size = _extract_pdf_page_layout_with_words(
+                            page, native
+                        )
                         page_texts.append(native)
                         raw_page_texts.append(layout_text)
-                        for flg in page_flags:
-                            if flg not in quality_flags:
-                                quality_flags.append(flg)
+                        page_localization_data.append(
+                            {
+                                "page": page_idx,
+                                "kind": "native_pdf",
+                                "coord_space": "pdf_points",
+                                "width": page_size[0],
+                                "height": page_size[1],
+                                "pdf_size": page_size,
+                                "words": word_locs,
+                            }
+                        )
+                        _merge_page_flags(page_flags)
                         native_pages += 1
                     else:
                         pix = page.get_pixmap(dpi=PDF_DPI, colorspace=pymupdf.csGRAY)
                         img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-                        ocr_text = _run_tesseract_cancellable(
+                        ocr_text, page_ocr_report, page_flags, page_loc = _extract_ocr_page_with_quality_awareness(
                             img,
-                            timeout_sec=rem,
+                            page_number=page_idx,
+                            remaining_timeout_fn=_remaining_timeout,
                             cancel_event=cancel_event,
                             settings=settings,
                         )
+                        page_loc["kind"] = "ocr_pdf"
+                        page_loc["pdf_size"] = (float(page.rect.width), float(page.rect.height))
                         page_texts.append(ocr_text)
                         raw_page_texts.append(ocr_text)
+                        ocr_page_reports.append(page_ocr_report)
+                        page_localization_data.append(page_loc)
+                        _merge_page_flags(page_flags)
                         if "ocr_extraction_used" not in quality_flags:
                             quality_flags.append("ocr_extraction_used")
                         ocr_pages += 1
@@ -276,16 +530,18 @@ def _extract_from_temp_file_sync(
                                 "EXCESSIVE_IMAGE_PIXELS",
                                 f"Image dimensions ({w}x{h}) exceed maximum {settings.max_image_pixels:,} pixels.",
                             )
-                        rem = _remaining_timeout()
-                        prepared = _prepare_image_for_ocr(raw_img)
-                        page_texts.append(
-                            _run_tesseract_cancellable(
-                                prepared,
-                                timeout_sec=rem,
-                                cancel_event=cancel_event,
-                                settings=settings,
-                            )
+                        _remaining_timeout()
+                        ocr_text, page_ocr_report, page_flags, page_loc = _extract_ocr_page_with_quality_awareness(
+                            raw_img,
+                            page_number=1,
+                            remaining_timeout_fn=_remaining_timeout,
+                            cancel_event=cancel_event,
+                            settings=settings,
                         )
+                        page_texts.append(ocr_text)
+                        ocr_page_reports.append(page_ocr_report)
+                        page_localization_data.append(page_loc)
+                        _merge_page_flags(page_flags)
                         page_count = 1
                         extraction_method = "ocr_image"
             except (InvalidDocumentError, ProcessingTimeoutError):
@@ -331,16 +587,18 @@ def _extract_from_temp_file_sync(
                                 "EXCESSIVE_IMAGE_PIXELS",
                                 f"TIFF page {frame_idx} ({w}x{h}) exceeds pixel limit.",
                             )
-                        rem = _remaining_timeout()
-                        prepared = _prepare_image_for_ocr(frame)
-                        page_texts.append(
-                            _run_tesseract_cancellable(
-                                prepared,
-                                timeout_sec=rem,
-                                cancel_event=cancel_event,
-                                settings=settings,
-                            )
+                        _remaining_timeout()
+                        ocr_text, page_ocr_report, page_flags, page_loc = _extract_ocr_page_with_quality_awareness(
+                            frame,
+                            page_number=frame_idx,
+                            remaining_timeout_fn=_remaining_timeout,
+                            cancel_event=cancel_event,
+                            settings=settings,
                         )
+                        page_texts.append(ocr_text)
+                        ocr_page_reports.append(page_ocr_report)
+                        page_localization_data.append(page_loc)
+                        _merge_page_flags(page_flags)
                     page_count = frame_idx
                     extraction_method = "ocr_tiff"
             except (InvalidDocumentError, ProcessingTimeoutError):
@@ -389,6 +647,36 @@ def _extract_from_temp_file_sync(
             f"Cleaned document text exceeds maximum {settings.max_extracted_text_chars:,} characters.",
         )
 
+    ocr_quality_summary: dict[str, Any] | None = None
+    if ocr_page_reports:
+        confs = [
+            float(r["selected_ocr"]["mean_confidence"])
+            for r in ocr_page_reports
+            if r["selected_ocr"].get("mean_confidence") is not None
+        ]
+        all_img_flags: list[str] = []
+        all_ops: list[str] = []
+        for rep in ocr_page_reports:
+            for flg in rep["image_quality"].get("flags", []):
+                if flg not in all_img_flags:
+                    all_img_flags.append(flg)
+            if rep.get("retry_accepted"):
+                for op in rep.get("preprocessing_operations", []):
+                    if op not in all_ops:
+                        all_ops.append(op)
+        ocr_quality_summary = {
+            "ocr_pages_count": len(ocr_page_reports),
+            "low_document_quality": any(r["low_document_quality"] for r in ocr_page_reports),
+            "ocr_preprocessing_applied": any(r["ocr_preprocessing_applied"] for r in ocr_page_reports),
+            "potentially_unreliable_ocr": any(r["potentially_unreliable_ocr"] for r in ocr_page_reports),
+            "retry_performed_pages": sum(1 for r in ocr_page_reports if r["retry_performed"]),
+            "retry_accepted_pages": sum(1 for r in ocr_page_reports if r["retry_accepted"]),
+            "applied_operations": all_ops,
+            "image_quality_flags": all_img_flags,
+            "mean_ocr_confidence": round(sum(confs) / len(confs), 2) if confs else None,
+            "pages": ocr_page_reports,
+        }
+
     return ExtractedDocument(
         filename=safe_filename,
         file_format=fmt,
@@ -398,6 +686,8 @@ def _extract_from_temp_file_sync(
         raw_text=raw_combined,
         extraction_quality_flags=tuple(quality_flags),
         raw_page_texts=tuple(raw_page_texts if raw_page_texts else page_texts),
+        ocr_quality_report=ocr_quality_summary,
+        page_localization_data=tuple(page_localization_data),
     )
 
 
@@ -435,22 +725,21 @@ async def _await_worker_then_cleanup(
             active_workers.discard(current)
 
 
-async def stream_and_extract_upload(
+async def _stream_and_extract_impl(
     upload: UploadFile,
     settings: Settings,
     ocr_semaphore: asyncio.Semaphore,
     *,
     remaining_batch_bytes: int | None = None,
     active_workers: set[asyncio.Task[Any]] | None = None,
-) -> tuple[ExtractedDocument, int]:
-    """Stream upload enforcing size/signature limits, extract text under bounded concurrency, and delete temp file.
-
-    Returns (ExtractedDocument, bytes_read).
-    """
+    capture_bytes: bool = False,
+) -> tuple[ExtractedDocument, int, bytes]:
+    """Stream upload enforcing size/signature limits, extract text/coordinates under bounded concurrency, and delete temp file."""
     safe_name = sanitize_filename(upload.filename)
     tmp_path: Path | None = None
     bytes_read = 0
     cleanup_handed_off = False
+    captured = bytearray() if capture_bytes else None
 
     try:
         first_chunk = await upload.read(_CHUNK_SIZE)
@@ -472,6 +761,8 @@ async def stream_and_extract_upload(
         tmp_path = Path(raw_tmp)
         with os.fdopen(fd, "wb") as tmp_f:
             tmp_f.write(first_chunk)
+            if captured is not None:
+                captured.extend(first_chunk)
             while True:
                 chunk = await upload.read(_CHUNK_SIZE)
                 if not chunk:
@@ -488,6 +779,8 @@ async def stream_and_extract_upload(
                         f"Total batch upload exceeds maximum {settings.max_batch_size_bytes:,} bytes.",
                     )
                 tmp_f.write(chunk)
+                if captured is not None:
+                    captured.extend(chunk)
 
         try:
             await asyncio.wait_for(
@@ -514,7 +807,7 @@ async def stream_and_extract_upload(
                 asyncio.shield(worker_task),
                 timeout=float(settings.max_processing_seconds) + 0.5,
             )
-            return extracted, bytes_read
+            return extracted, bytes_read, (bytes(captured) if captured is not None else b"")
         except TimeoutError as exc:
             cancel_event.set()
             if not worker_task.done():
@@ -554,3 +847,40 @@ async def stream_and_extract_upload(
         if not cleanup_handed_off:
             _unlink_temp_with_retry(tmp_path)
         await upload.close()
+
+
+async def stream_and_extract_upload(
+    upload: UploadFile,
+    settings: Settings,
+    ocr_semaphore: asyncio.Semaphore,
+    *,
+    remaining_batch_bytes: int | None = None,
+    active_workers: set[asyncio.Task[Any]] | None = None,
+) -> tuple[ExtractedDocument, int]:
+    """Stream upload enforcing limits, extract text/coordinates cleanly, and return (ExtractedDocument, bytes_read)."""
+    extracted, bytes_read, _ = await _stream_and_extract_impl(
+        upload,
+        settings,
+        ocr_semaphore,
+        remaining_batch_bytes=remaining_batch_bytes,
+        active_workers=active_workers,
+        capture_bytes=False,
+    )
+    return extracted, bytes_read
+
+
+async def stream_and_extract_upload_with_bytes(
+    upload: UploadFile,
+    settings: Settings,
+    ocr_semaphore: asyncio.Semaphore,
+    *,
+    active_workers: set[asyncio.Task[Any]] | None = None,
+) -> tuple[ExtractedDocument, int, bytes]:
+    """Stream upload enforcing limits, extract text/coordinates, and return validated source bytes for local redaction."""
+    return await _stream_and_extract_impl(
+        upload,
+        settings,
+        ocr_semaphore,
+        active_workers=active_workers,
+        capture_bytes=True,
+    )

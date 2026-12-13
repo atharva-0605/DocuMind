@@ -13,14 +13,17 @@ from backend.config import Settings
 from backend.dependencies import (
     get_active_workers,
     get_app_settings,
+    get_auth_service,
     get_model_service,
     get_ocr_semaphore,
+    get_optional_auth_session,
     get_pii_semaphore,
     get_pii_service,
     get_request_id,
 )
 from backend.routes.classification import _parse_bounded_multipart
 from backend.schemas import DocumentProcessResponse, ErrorResponse
+from backend.services.auth_service import AuthenticatedSession, AuthService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import (
     PIIService,
@@ -33,6 +36,8 @@ router = APIRouter(prefix="/documents", tags=["Unified Document Processing"])
 
 _PROCESS_ERROR_RESPONSES = {
     status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+    status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+    status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
     status.HTTP_413_CONTENT_TOO_LARGE: {"model": ErrorResponse},
     status.HTTP_415_UNSUPPORTED_MEDIA_TYPE: {"model": ErrorResponse},
     status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
@@ -118,6 +123,8 @@ def _parse_bool_form(raw: str | None, *, default: bool, field_name: str) -> bool
 async def process_document(
     request: Request,
     response: Response,
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
+    auth_service: AuthService = Depends(get_auth_service),
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     model_service: ModelService = Depends(get_model_service),
@@ -183,7 +190,7 @@ async def process_document(
         await target.close()
         raise
 
-    return await process_uploaded_document(
+    res = await process_uploaded_document(
         upload=target,
         mode=mode,
         categories=categories,
@@ -200,3 +207,13 @@ async def process_document(
         pii_semaphore=pii_semaphore,
         active_workers=active_workers,
     )
+    if auth_session is not None:
+        auth_service.record_document_history(
+            owner_id=auth_session.user_id,
+            document_name=res.filename or "uploaded_document",
+            operation_type="pii_masking",
+            document_category=res.classification.predicted_label,
+            processing_status=f"masked_{res.pii_masking.mode}",
+            pii_entities_masked=res.pii_masking.total_masked_entities,
+        )
+    return res

@@ -242,16 +242,21 @@ class DocumentExtractionService:
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             msg = str(exc)
             low = msg.lower()
+            cat = getattr(exc, "failure_category", "unknown")
             status: ExtractionStatusLiteral = (
                 "failed_timeout"
-                if "timed out" in low
-                else ("failed_invalid_output" if "schema" in low or "empty" in low else "failed_unavailable")
+                if (cat == "timeout" or "timed out" in low)
+                else (
+                    "failed_invalid_output"
+                    if (cat == "invalid_response" or "schema" in low or "empty" in low)
+                    else "failed_unavailable"
+                )
             )
             return DocumentExtractionResponse(
                 document_type=doc_type,
                 extraction_status=status,
                 extracted_fields={},
-                extraction_warnings=base_warnings + ["Gemini structured extraction failed safely without fabricating values."],
+                extraction_warnings=base_warnings + [f"Local processing preserved; {msg}"],
                 classification_source=cls_source,
                 stage1_predicted_label=s1_label,
                 model_version=self.client.settings.gemini_model,

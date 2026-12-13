@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="dsGradPrimary" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="52%" stop-color="#8B5CF6" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+    <linearGradient id="dsGradSoft" x1="12" y1="10" x2="52" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EEF2FF" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#dsGradPrimary)" />
+  <path d="M19 14H35L45 24V46C45 48.2091 43.2091 50 41 50H19C16.7909 50 15 48.2091 15 46V18C15 15.7909 16.7909 14 19 14Z" fill="url(#dsGradSoft)" opacity="0.96" />
+  <path d="M35 14V22C35 23.1046 35.8954 24 37 24H45" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  <line x1="21" y1="26" x2="31" y2="26" stroke="#6366F1" stroke-width="2.2" stroke-linecap="round" />
+  <line x1="21" y1="32" x2="29" y2="32" stroke="#8B5CF6" stroke-width="2.2" stroke-linecap="round" />
+  <path d="M40 31L48 34.4V40.8C48 45.7 44.6 49.8 40 51.4C35.4 49.8 32 45.7 32 40.8V34.4L40 31Z" fill="url(#dsGradPrimary)" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round" />
+  <path d="M36.8 40.8L39.1 43.1L43.5 38.6" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -110,13 +110,14 @@ class _PreparationRecord:
 
 @dataclass
 class _RAGSessionRecord:
-    """Bounded local-dev session binding a server-generated owner_id to a SHA-256 token digest."""
+    """Bounded local-dev or authenticated session binding owner_id and preparation records."""
 
     session_id: str
     owner_id: str
     token_sha256: str
     created_at_monotonic: float
     expires_at_monotonic: float
+    persistent_owner: bool = False
     preparations: OrderedDict[str, _PreparationRecord] = field(default_factory=OrderedDict)
 
 
@@ -230,6 +231,7 @@ class RAGAPIService:
         *,
         model_service: ModelService,
         pii_service: PIIService,
+        auth_service: Any | None = None,
         rag_settings_override: RAGSettings | None = None,
         genai_client_override: GeminiStructuredClient | None = None,
     ) -> None:
@@ -237,6 +239,7 @@ class RAGAPIService:
         self.settings = settings
         self.model_service = model_service
         self.pii_service = pii_service
+        self.auth_service = auth_service
         self._rag_settings_override = rag_settings_override
         self._genai_client_override = genai_client_override
         self._sessions: OrderedDict[str, _RAGSessionRecord] = OrderedDict()
@@ -343,6 +346,8 @@ class RAGAPIService:
 
     def _best_effort_purge_owner(self, owner_id: str) -> None:
         """Delete orphaned temporary dev_owner_* documents from PostgreSQL on expiry/eviction/shutdown."""
+        if not str(owner_id).startswith("dev_owner_"):
+            return
         try:
             rag_cfg = self._effective_rag_settings()
             if rag_cfg.database_url is None:
@@ -373,7 +378,7 @@ class RAGAPIService:
             rec = self._sessions.pop(sid, None)
             if rec is not None:
                 self._notify_session_invalidated(sid, rec.owner_id)
-                if purge_db:
+                if purge_db and not rec.persistent_owner:
                     self._best_effort_purge_owner(rec.owner_id)
 
         for rec in self._sessions.values():
@@ -407,6 +412,56 @@ class RAGAPIService:
         if not hmac.compare_digest(_hash_token(session_token.strip()), rec.token_sha256):
             raise APIError(403, "INVALID_RAG_SESSION_TOKEN", "Invalid X-RAG-Session-Token.")
         return rec
+
+    def _authorize_actor(
+        self,
+        *,
+        auth_session: Any | None,
+        session_id: str | None,
+        session_token: str | None,
+    ) -> _RAGSessionRecord:
+        """Resolve persistent Bearer session or legacy local-dev session when explicitly enabled."""
+        if auth_session is not None:
+            self._prune_sessions(purge_db=True)
+            sid = str(auth_session.session_id)
+            rec = self._sessions.get(sid)
+            now = time.monotonic()
+            if rec is None:
+                while len(self._sessions) >= self.settings.max_rag_sessions:
+                    evicted_sid, evicted = self._sessions.popitem(last=False)
+                    self._notify_session_invalidated(evicted_sid, evicted.owner_id)
+                    if not evicted.persistent_owner:
+                        self._best_effort_purge_owner(evicted.owner_id)
+                rec = _RAGSessionRecord(
+                    session_id=sid,
+                    owner_id=str(auth_session.user_id),
+                    token_sha256="auth_managed",
+                    created_at_monotonic=now,
+                    expires_at_monotonic=now + float(self.settings.auth_session_ttl_seconds),
+                    persistent_owner=True,
+                )
+                self._sessions[sid] = rec
+            return rec
+
+        if not self.settings.allow_legacy_dev_sessions:
+            raise APIError(
+                401,
+                "AUTHENTICATION_REQUIRED",
+                "Authentication is required. Sign in and pass Authorization: Bearer <token>.",
+            )
+        return self._authorize_session(session_id, session_token)
+
+    def invalidate_auth_session(self, session_id: str, _user_id: str) -> None:
+        """Clean transient RAG QA preparations on logout/revocation while preserving persistent documents."""
+        rec = self._sessions.pop(session_id, None)
+        if rec is None:
+            return
+        qa = self._qa_service
+        for pid, prec in list(rec.preparations.items()):
+            prec.cancelled = True
+            if qa is not None:
+                qa._invalidate_preparation(pid)
+        rec.preparations.clear()
 
     def get_readiness_status(self) -> tuple[int, RAGReadyResponse]:
         """Return sanitized RAG + embedding + PostgreSQL + GenAI readiness without exposing secrets."""
@@ -490,6 +545,12 @@ class RAGAPIService:
         require_rag_enabled: bool = True,
     ) -> RAGSessionCreateResponse:
         """Issue a shared local-dev session bound to server-generated owner_id and SHA-256 digest."""
+        if not self.settings.allow_legacy_dev_sessions:
+            raise APIError(
+                403,
+                "LEGACY_DEV_SESSIONS_DISABLED",
+                "Anonymous local-dev sessions are disabled (ALLOW_LEGACY_DEV_SESSIONS=false). Use POST /api/v1/auth/login.",
+            )
         if require_rag_enabled:
             self._require_rag_enabled()
         self._prune_sessions(purge_db=True)
@@ -497,7 +558,8 @@ class RAGAPIService:
         while len(self._sessions) >= self.settings.max_rag_sessions:
             evicted_sid, evicted = self._sessions.popitem(last=False)
             self._notify_session_invalidated(evicted_sid, evicted.owner_id)
-            self._best_effort_purge_owner(evicted.owner_id)
+            if not evicted.persistent_owner:
+                self._best_effort_purge_owner(evicted.owner_id)
 
         ttl = (
             float(ttl_seconds)
@@ -571,12 +633,15 @@ class RAGAPIService:
         ocr_semaphore: asyncio.Semaphore,
         pii_semaphore: asyncio.Semaphore,
         rag_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> RAGDocumentIndexResponse:
         """Extract upload, classify via Stage 1, mask via Stage 2, chunk, embed, and persist in pgvector."""
         t0 = time.perf_counter()
         _, idx, _, _ = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         override_cat = parse_rag_document_form(form_fields)
 
         bundle = _require_verified_bundle(self.model_service)
@@ -618,6 +683,10 @@ class RAGAPIService:
             manual_review_recommended=manual_review,
             review_status=_resolve_review_status(accepted, manual_review),
             model_version=str(cls_raw.get("model_version", self.settings.expected_active_version)),
+            structural_conflict_detected=bool(cls_raw.get("structural_conflict_detected", False)),
+            conflicting_evidence=list(cls_raw.get("conflicting_evidence") or []),
+            structural_advisory_note=cls_raw.get("structural_advisory_note"),
+            structural_assessment=cls_raw.get("structural_assessment"),
         )
         eff_cat = override_cat or (
             cls_summary.predicted_label if cls_summary.accepted else UNKNOWN_CLASS
@@ -709,6 +778,17 @@ class RAGAPIService:
             ) from exc
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if self.auth_service is not None:
+            self.auth_service.record_document_history(
+                owner_id=session.owner_id,
+                document_id=idx_res.document.document_id,
+                document_name=idx_res.document.document_name,
+                operation_type="rag_index",
+                document_category=idx_res.document.document_category,
+                processing_status=("duplicate" if idx_res.is_duplicate else "indexed"),
+                pii_entities_masked=total_masked,
+                chunk_count=idx_res.document.chunk_count,
+            )
         _logger.info(
             "Indexed RAG document request_id=%s owner=%s doc_id=%s dup=%s chunks=%d ms=%.2f",
             api_request_id,
@@ -728,6 +808,8 @@ class RAGAPIService:
             pii_entities_masked=total_masked,
             privacy_warnings=list(idx_res.privacy_warnings),
             processing_time_ms=total_ms,
+            extraction_quality_flags=list(extracted.extraction_quality_flags),
+            ocr_quality_report=extracted.ocr_quality_report,
         )
 
     async def list_documents(
@@ -737,10 +819,13 @@ class RAGAPIService:
         session_token: str | None,
         api_request_id: str,
         rag_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> RAGDocumentListResponse:
         _, idx, _, _ = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         try:
             docs = await run_rag_bounded(
                 lambda: idx.list_documents(owner_id=session.owner_id),
@@ -769,10 +854,13 @@ class RAGAPIService:
         session_token: str | None,
         api_request_id: str,
         rag_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> RAGDocumentDetailResponse:
         _, idx, _, _ = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         if not _DOC_ID_RE.match(document_id):
             raise InvalidDocumentError("INVALID_DOCUMENT_ID", "Invalid document_id format.")
         try:
@@ -807,13 +895,22 @@ class RAGAPIService:
         session_token: str | None,
         api_request_id: str,
         rag_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> RAGDocumentDeleteResponse:
         _, idx, _, qa = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         if not _DOC_ID_RE.match(document_id):
             raise InvalidDocumentError("INVALID_DOCUMENT_ID", "Invalid document_id format.")
         try:
+            existing_doc = await run_rag_bounded(
+                lambda: idx.repository.get_document(owner_id=session.owner_id, document_id=document_id),
+                settings=self.settings,
+                rag_semaphore=rag_semaphore,
+                active_workers=active_workers,
+            )
             deleted = await run_rag_bounded(
                 lambda: idx.delete_document(owner_id=session.owner_id, document_id=document_id),
                 settings=self.settings,
@@ -831,6 +928,17 @@ class RAGAPIService:
                 404,
                 "RAG_DOCUMENT_NOT_FOUND",
                 "Document not found in the authorized owner scope.",
+            )
+
+        if self.auth_service is not None and existing_doc is not None:
+            self.auth_service.record_document_history(
+                owner_id=session.owner_id,
+                document_id=None,
+                document_name=existing_doc.document_name,
+                operation_type="document_delete",
+                document_category=existing_doc.document_category,
+                processing_status="deleted",
+                chunk_count=existing_doc.chunk_count,
             )
 
         invalidated_cnt = 0
@@ -863,10 +971,13 @@ class RAGAPIService:
         session_token: str | None,
         api_request_id: str,
         rag_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> RAGSearchResponse:
         _, _, ret, _ = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         try:
             res = await run_rag_bounded(
                 lambda: ret.retrieve(
@@ -925,10 +1036,13 @@ class RAGAPIService:
         api_request_id: str,
         pii_semaphore: asyncio.Semaphore,
         rag_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> RAGQAPrepareResponse:
         _, _, _, qa = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         _require_ready_pii_service(self.pii_service)
         pii_bundle = self.pii_service.bundle
         assert pii_bundle is not None
@@ -1038,10 +1152,13 @@ class RAGAPIService:
         session_token: str | None,
         api_request_id: str,
         genai_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> RAGQAAuthorizeResponse:
         _, _, _, qa = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         prec = self._resolve_session_preparation(session=session, preparation_id=preparation_id)
 
         if prec.in_flight or prec.lock.locked():
@@ -1146,6 +1263,27 @@ class RAGAPIService:
             finally:
                 prec.in_flight = False
 
+            if self.auth_service is not None:
+                doc_cat = (
+                    prep.retrieved_chunks[0].document_category
+                    if prep.retrieved_chunks
+                    else UNKNOWN_CLASS
+                )
+                doc_label = (
+                    prep.retrieved_chunks[0].document_name
+                    if len(prep.document_ids) == 1 and prep.retrieved_chunks
+                    else (f"RAG Q&A ({len(prep.document_ids)} docs)" if prep.document_ids else "RAG Q&A")
+                )
+                self.auth_service.record_document_history(
+                    owner_id=session.owner_id,
+                    document_id=(prep.document_ids[0] if len(prep.document_ids) == 1 else None),
+                    document_name=doc_label,
+                    operation_type="rag_qa",
+                    document_category=doc_cat,
+                    processing_status=qa_resp.answer_status,
+                    chunk_count=len(prep.retrieved_chunks),
+                )
+
             return RAGQAAuthorizeResponse(
                 request_id=api_request_id,
                 preparation_id=preparation_id,
@@ -1174,9 +1312,12 @@ class RAGAPIService:
         session_id: str | None,
         session_token: str | None,
         api_request_id: str,
+        auth_session: Any | None = None,
     ) -> RAGQACancelResponse:
         _, _, _, qa = self._require_rag_enabled()
-        session = self._authorize_session(session_id, session_token)
+        session = self._authorize_actor(
+            auth_session=auth_session, session_id=session_id, session_token=session_token
+        )
         prec = self._resolve_session_preparation(session=session, preparation_id=preparation_id)
         if prec.in_flight or prec.lock.locked():
             raise APIError(
@@ -1201,4 +1342,5 @@ class RAGAPIService:
         for sid, rec in sessions_snapshot:
             self._notify_session_invalidated(sid, rec.owner_id)
         for _, rec in sessions_snapshot:
-            self._best_effort_purge_owner(rec.owner_id)
+            if not rec.persistent_owner:
+                self._best_effort_purge_owner(rec.owner_id)

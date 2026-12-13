@@ -78,6 +78,10 @@ class ClassificationStateSummary(BaseModel):
     manual_review_recommended: bool = True
     uncertainty_preserved: Literal[True] = True
     manual_category_override: str | None = None
+    structural_conflict_detected: bool = False
+    conflicting_evidence: list[str] = Field(default_factory=list)
+    structural_advisory_note: str | None = None
+    structural_assessment: dict[str, Any] | None = None
 
 
 class AgentPrivacyReviewState(BaseModel):
@@ -404,3 +408,15 @@ class AgentWorkflowResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
     checkpoint_cleaned_up: bool = False
     production_approved: Literal[False] = False
+
+
+class WorkflowSecurityError(PermissionError):
+    """Raised on unauthorized cross-owner, missing-scope, expired, or invalid-workflow access."""
+
+    def __init__(self, error_code: str, message: str) -> None:
+        self.error_code = error_code
+        super().__init__(message)
+
+
+class WorkflowCapacityError(RuntimeError):
+    """Raised when bounded concurrent workflow worker slots are saturated."""

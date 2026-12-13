@@ -64,7 +64,7 @@ def _assert_required_warnings_present(warnings: list[str]) -> None:
 
 def test_pii_readiness_openapi_swagger_and_model_reuse() -> None:
     """Verify /api/v1/pii/ready, OpenAPI Swagger documentation, no-store headers, and singleton reuse."""
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         r1 = client.get("/api/v1/pii/ready")
         assert r1.status_code == 200
@@ -111,7 +111,7 @@ def test_pii_detect_and_mask_modes_selective_indian_reviewed_and_privacy(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify /pii/detect and /pii/mask across modes, Indian subtypes, reviewed_spans, and privacy safety."""
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     fictional_text = (
         "Applicant: Riya Sharma\n"
         "Email: riya.sharma@example.com\n"
@@ -231,7 +231,7 @@ def test_pii_detect_and_mask_modes_selective_indian_reviewed_and_privacy(
 def test_unified_document_process_pdf_ocr_image_and_unknown_handling() -> None:
     """Verify /documents/process handles native PDF, OCR image, Unknown docs, and temp cleanup."""
     before_temps = _docusafe_temp_files()
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
 
     invoice_pii = (
         "INVOICE #INV-2026-8844\n"
@@ -318,7 +318,7 @@ def test_validation_errors_stage2_failure_isolation_and_stage1_preservation(
 ) -> None:
     """Verify input validation limits, mid-request failure handling, and Stage 1 isolation when Stage 2 fails."""
     # A. Validation limits on PII & unified upload endpoints
-    tight = Settings(max_file_size_bytes=20_000, max_extracted_text_chars=500)
+    tight = Settings(max_file_size_bytes=20_000, max_extracted_text_chars=500, allow_legacy_dev_sessions=True)
     app = create_app(tight)
     with TestClient(app) as client:
         assert client.post("/api/v1/pii/detect", json={"text": "   "}).json()["error_code"] == "EMPTY_TEXT"
@@ -370,7 +370,7 @@ def test_validation_errors_stage2_failure_isolation_and_stage1_preservation(
     # B. Broken Stage 2 PII model dir MUST return 503 for Stage 2, while Stage 1 stays 200 & functional!
     bad_pii_dir = tmp_path / "missing_pii_weights"
     bad_pii_dir.mkdir(parents=True, exist_ok=True)
-    isolated_settings = Settings(pii_model_dir=bad_pii_dir)
+    isolated_settings = Settings(pii_model_dir=bad_pii_dir, allow_legacy_dev_sessions=True)
     app_iso = create_app(isolated_settings)
     with TestClient(app_iso) as client_iso:
         s1_ready = client_iso.get("/api/v1/ready")
@@ -442,7 +442,7 @@ async def test_concurrent_pii_requests_and_timeout_reaper_capacity_safety(
     assert recovered == "ok_after_recovery"
 
     # Also verify concurrent async ASGI HTTP requests reuse model safely without crashing
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     transport = httpx.ASGITransport(app=app)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:

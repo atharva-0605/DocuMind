@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import asyncio
+import hashlib
 import hmac
 import logging
 import re
@@ -53,7 +55,11 @@ from ml.config import UNKNOWN_CLASS
 from ml.genai.client import GeminiStructuredClient
 from ml.genai.config import disable_external_tracing_env, resolve_genai_settings
 from ml.genai.privacy import compute_payload_sha256, sanitize_external_references
-from ml.genai.workflow import DocumentAnalysisService
+from ml.genai.workflow import (
+    DocumentAnalysisService,
+    InvalidWorkflowTransitionError,
+    WorkflowSessionExpiredError,
+)
 from ml.pii.masking import get_cached_pii_model
 from ml.rag import RAGSettings, resolve_rag_settings
 from ml.rag.config import RAG_SUPPORTED_CATEGORIES
@@ -255,13 +261,20 @@ def _map_security_error(exc: WorkflowSecurityError) -> APIError:
         return APIError(404, code, str(exc))
     if code in {"CROSS_OWNER_ACCESS", "CROSS_OWNER_RESUME_FORBIDDEN", "MISSING_OWNER_SCOPE"}:
         return APIError(403, code, str(exc))
-    if code in {"WORKFLOW_CANCELLED", "APPROVAL_EXPIRED", "PREPARATION_MISSING"}:
+    if code in {
+        "WORKFLOW_CANCELLED",
+        "APPROVAL_EXPIRED",
+        "PREPARATION_MISSING",
+        "STAGE3_CHILD_WORKFLOW_EXPIRED",
+        "STAGE3_CHILD_WORKFLOW_MISSING",
+    }:
         return APIError(410, code, str(exc))
     if code in {
         "WORKFLOW_NOT_AWAITING_APPROVAL",
         "CONCURRENT_RESUME_CONFLICT",
         "DUPLICATE_AUTHORIZATION_ATTEMPT",
         "PAYLOAD_SHA256_MISMATCH",
+        "INVALID_CHILD_WORKFLOW_STATE",
     }:
         return APIError(409, code, str(exc))
     return APIError(400, code, str(exc))
@@ -277,6 +290,7 @@ class AgentAPIService:
         model_service: ModelService,
         pii_service: PIIService,
         rag_api_service: RAGAPIService,
+        auth_service: Any | None = None,
         agent_settings_override: AgentSettings | None = None,
         rag_settings_override: RAGSettings | None = None,
         genai_client_override: GeminiStructuredClient | None = None,
@@ -287,6 +301,7 @@ class AgentAPIService:
         self.model_service = model_service
         self.pii_service = pii_service
         self.rag_api_service = rag_api_service
+        self.auth_service = auth_service
         self._agent_settings_override = agent_settings_override
         self._rag_settings_override = rag_settings_override
         self._genai_client_override = genai_client_override
@@ -296,6 +311,7 @@ class AgentAPIService:
         self._orchestrator: AgentWorkflowOrchestrator | None = None
         self._last_genai_key: tuple[Any, ...] | None = None
         self._last_rag_key: tuple[Any, ...] | None = None
+        self._ocr_meta_by_workflow: dict[str, tuple[list[str], dict[str, Any] | None]] = {}
 
         self.rag_api_service.register_session_invalidation_callback(self._on_dev_session_invalidated)
 
@@ -324,20 +340,46 @@ class AgentAPIService:
             except Exception:
                 pass
 
+        ag_cfg = self._effective_agent_settings()
         ge_client = self._effective_genai_client()
+        raw_api_key = (
+            ge_client.settings.google_api_key.get_secret_value().strip()
+            if ge_client.settings.google_api_key is not None
+            else ""
+        )
+        key_fp = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()[:16] if raw_api_key else ""
+        override_id = id(self._genai_client_override) if self._genai_client_override is not None else 0
         ge_key = (
-            id(ge_client),
+            override_id,
             ge_client.settings.genai_enabled,
             ge_client.settings.gemini_model,
             ge_client.settings.genai_timeout_seconds,
+            key_fp,
         )
-        if self._container._analysis_service is None or self._last_genai_key != ge_key:
-            self._container._analysis_service = DocumentAnalysisService(genai_client=ge_client)
+        if self._container._analysis_service is None:
+            child_cap = max(int(self.settings.max_analysis_sessions), int(ag_cfg.max_active_workflows))
+            child_ttl = max(float(self.settings.analysis_session_ttl_seconds), float(ag_cfg.approval_expiration_seconds))
+            self._container._analysis_service = DocumentAnalysisService(
+                settings=self.settings,
+                stage1_bundle=self._container._stage1_bundle,
+                pii_bundle=self._container._pii_bundle,
+                genai_client=ge_client,
+                max_transient_sessions=child_cap,
+                session_ttl_seconds=child_ttl,
+            )
+            self._last_genai_key = ge_key
+        elif self._last_genai_key != ge_key:
+            # Update client and cached bundles in place so active child Stage 3 sessions are NEVER wiped!
+            self._container._analysis_service._genai_client = ge_client
+            if self._container._stage1_bundle is not None:
+                self._container._analysis_service._stage1_bundle = self._container._stage1_bundle
+            if self._container._pii_bundle is not None:
+                self._container._analysis_service._pii_bundle = self._container._pii_bundle
             self._last_genai_key = ge_key
 
         rag_cfg = self._effective_rag_settings()
         dsn_val = rag_cfg.database_url.get_secret_value() if rag_cfg.database_url is not None else ""
-        rag_key = (rag_cfg.rag_enabled, dsn_val, rag_cfg.db_schema, id(ge_client))
+        rag_key = (rag_cfg.rag_enabled, dsn_val, rag_cfg.db_schema, override_id)
         if self._last_rag_key != rag_key:
             if rag_cfg.rag_enabled and rag_cfg.database_url is not None:
                 try:
@@ -357,6 +399,8 @@ class AgentAPIService:
                 self._container._rag_retrieval_service = None
                 self._container._rag_qa_service = None
             self._last_rag_key = rag_key
+        elif self._container._rag_qa_service is not None:
+            self._container._rag_qa_service._genai_client = ge_client
 
         if self._orchestrator is None:
             adk_svc = ADKIntentService(
@@ -389,19 +433,17 @@ class AgentAPIService:
         purged = 0
         for rt in self._orchestrator.runtime_store.all_runtimes():
             if rt.session_id == session_id:
-                if rt.stage3_analysis_workflow_id:
-                    try:
-                        self._orchestrator.services.get_analysis_service().delete_session(
-                            rt.stage3_analysis_workflow_id
-                        )
-                    except Exception:
-                        pass
+                self._orchestrator._discard_child_stage3(rt.stage3_analysis_workflow_id)
                 self._orchestrator._delete_checkpoint_thread(rt.thread_id)
                 self._orchestrator.runtime_store.scrub_sensitive_working_memory(rt)
                 self._orchestrator.runtime_store.remove(rt.workflow_id)
                 purged += 1
         if purged > 0:
-            _logger.info("Purged %d agent workflow(s) after dev session invalidation session=%s", purged, session_id)
+            _logger.info("Purged %d agent workflow(s) after session invalidation session=%s", purged, session_id)
+
+    def invalidate_auth_session(self, session_id: str, user_id: str) -> None:
+        """Purge transient agent workflows belonging to a logged-out, expired, or revoked auth session."""
+        self._on_dev_session_invalidated(session_id, user_id)
 
     def _require_agent_enabled(self) -> tuple[AgentSettings, AgentWorkflowOrchestrator]:
         ag_cfg = self._effective_agent_settings()
@@ -432,6 +474,34 @@ class AgentAPIService:
             )
         return self.rag_api_service.authorize_shared_session(eff_id, eff_tok)
 
+    def _authorize_actor(
+        self,
+        *,
+        auth_session: Any | None,
+        agent_session_id: str | None,
+        agent_session_token: str | None,
+        rag_session_id: str | None = None,
+        rag_session_token: str | None = None,
+    ) -> tuple[str, str, float]:
+        if auth_session is not None:
+            ttl_rem = max(
+                0.0,
+                (auth_session.expires_at - datetime.now(timezone.utc)).total_seconds(),
+            )
+            return str(auth_session.session_id), str(auth_session.user_id), ttl_rem
+        if not self.settings.allow_legacy_dev_sessions:
+            raise APIError(
+                401,
+                "AUTHENTICATION_REQUIRED",
+                "Authentication is required. Sign in and pass Authorization: Bearer <token>.",
+            )
+        return self._authorize_dev_session(
+            agent_session_id=agent_session_id,
+            agent_session_token=agent_session_token,
+            rag_session_id=rag_session_id,
+            rag_session_token=rag_session_token,
+        )
+
     def _resolve_session_workflow(
         self,
         *,
@@ -446,7 +516,11 @@ class AgentAPIService:
         orch.cleanup_expired()
         rt = orch.runtime_store.get(wid)
         if rt is None:
-            raise APIError(404, "AGENT_WORKFLOW_NOT_FOUND", "Agent workflow not found or expired.")
+            raise APIError(
+                404,
+                "AGENT_WORKFLOW_NOT_FOUND",
+                "Agent workflow not found, expired, or interrupted by server restart.",
+            )
         if rt.session_id != session_id or rt.owner_id != owner_id:
             raise APIError(
                 403,
@@ -457,8 +531,8 @@ class AgentAPIService:
             raise APIError(410, "WORKFLOW_CANCELLED", "Agent workflow was cancelled.")
         return rt
 
-    @staticmethod
     def _to_workflow_response(
+        self,
         res: AgentWorkflowResult,
         *,
         request_id: str,
@@ -491,6 +565,7 @@ class AgentAPIService:
         cites = list(res.verified_citations) if res.verified_citations else None
         clar_req = True if res.clarification_required else None
         clar_msg = res.clarification_message if res.clarification_required else None
+        ext_flags, ocr_rep = self._ocr_meta_by_workflow.get(res.workflow_id, ([], None))
 
         return AgentWorkflowResponse(
             request_id=request_id,
@@ -517,7 +592,35 @@ class AgentAPIService:
             warnings=list(res.warnings),
             errors=list(res.errors),
             checkpoint_cleaned_up=res.checkpoint_cleaned_up,
+            extraction_quality_flags=list(ext_flags),
+            ocr_quality_report=ocr_rep,
         )
+
+    @staticmethod
+    def _extract_history_metrics(res: Any) -> tuple[str, int, int, str | None]:
+        """Extract sanitized category, masked PII count, chunk count, and document ID for PostgreSQL logging."""
+        cls_obj = getattr(res, "classification_result", None)
+        if isinstance(cls_obj, Mapping):
+            cls_label = str(cls_obj.get("predicted_label") or UNKNOWN_CLASS)
+        elif cls_obj is not None:
+            cls_label = str(getattr(cls_obj, "predicted_label", UNKNOWN_CLASS) or UNKNOWN_CLASS)
+        else:
+            cls_label = UNKNOWN_CLASS
+
+        pii_obj = getattr(res, "pii_result", None)
+        if isinstance(pii_obj, Mapping):
+            masked_cnt = int(pii_obj.get("total_masked_entities", 0) or 0)
+        elif pii_obj is not None:
+            masked_cnt = int(getattr(pii_obj, "total_masked_entities", 0) or 0)
+        else:
+            prs = getattr(res, "privacy_review_status", None)
+            masked_cnt = int(getattr(prs, "total_entities_masked", 0) or 0) if prs is not None else 0
+
+        idx_obj = getattr(res, "indexing_result", None)
+        chunk_cnt = int(idx_obj.get("chunk_count", 0) or 0) if isinstance(idx_obj, Mapping) else 0
+        raw_doc_id = idx_obj.get("document_id") if isinstance(idx_obj, Mapping) else None
+        doc_id = str(raw_doc_id) if raw_doc_id else None
+        return cls_label, masked_cnt, chunk_cnt, doc_id
 
     def get_readiness_status(self) -> tuple[int, AgentReadyResponse]:
         """Return sanitized Stage 5 + dependency readiness without exposing keys or DSNs."""
@@ -595,6 +698,12 @@ class AgentAPIService:
         api_request_id: str,
     ) -> AgentSessionCreateResponse:
         """Issue a shared local-dev session bound to server-generated owner_id."""
+        if not self.settings.allow_legacy_dev_sessions:
+            raise APIError(
+                403,
+                "LEGACY_DEV_SESSIONS_DISABLED",
+                "Anonymous local-dev sessions are disabled (ALLOW_LEGACY_DEV_SESSIONS=false). Use POST /api/v1/auth/login.",
+            )
         self._require_agent_enabled()
         shared = self.rag_api_service.create_shared_session(
             ttl_seconds=(body.ttl_seconds if body is not None else None),
@@ -620,13 +729,15 @@ class AgentAPIService:
         rag_session_token: str | None,
         api_request_id: str,
         agent_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None,
     ) -> AgentWorkflowResponse:
         """Start an agent workflow from JSON input inside bounded worker capacity."""
         ag_cfg, orch = self._require_agent_enabled()
         _require_verified_bundle(self.model_service)
         _require_ready_pii_service(self.pii_service)
-        sid, owner_id, _ = self._authorize_dev_session(
+        sid, owner_id, _ = self._authorize_actor(
+            auth_session=auth_session,
             agent_session_id=agent_session_id,
             agent_session_token=agent_session_token,
             rag_session_id=rag_session_id,
@@ -666,6 +777,19 @@ class AgentAPIService:
         except WorkflowSecurityError as exc:
             raise _map_security_error(exc) from exc
 
+        if self.auth_service is not None:
+            cls_label, masked_cnt, chunk_cnt, doc_id = self._extract_history_metrics(res)
+            self.auth_service.record_document_history(
+                owner_id=owner_id,
+                document_id=doc_id,
+                document_name=(body.document_name or "agent_text_request"),
+                operation_type="agent_workflow",
+                document_category=cls_label,
+                processing_status=res.status,
+                pii_entities_masked=masked_cnt,
+                chunk_count=chunk_cnt,
+            )
+
         return self._to_workflow_response(res, request_id=api_request_id)
 
     async def start_workflow_from_upload(
@@ -680,13 +804,15 @@ class AgentAPIService:
         api_request_id: str,
         ocr_semaphore: asyncio.Semaphore,
         agent_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None,
     ) -> AgentWorkflowResponse:
         """Validate/extract uploaded file once cleanly via Stage 1-2 OCR and execute LangGraph workflow."""
         ag_cfg, orch = self._require_agent_enabled()
         _require_verified_bundle(self.model_service)
         _require_ready_pii_service(self.pii_service)
-        sid, owner_id, _ = self._authorize_dev_session(
+        sid, owner_id, _ = self._authorize_actor(
+            auth_session=auth_session,
             agent_session_id=agent_session_id,
             agent_session_token=agent_session_token,
             rag_session_id=rag_session_id,
@@ -738,6 +864,23 @@ class AgentAPIService:
         except WorkflowSecurityError as exc:
             raise _map_security_error(exc) from exc
 
+        if self.auth_service is not None:
+            cls_label, masked_cnt, chunk_cnt, doc_id = self._extract_history_metrics(res)
+            self.auth_service.record_document_history(
+                owner_id=owner_id,
+                document_id=doc_id,
+                document_name=(req_model.document_name or extracted.filename),
+                operation_type="agent_workflow",
+                document_category=cls_label,
+                processing_status=res.status,
+                pii_entities_masked=masked_cnt,
+                chunk_count=chunk_cnt,
+            )
+
+        self._ocr_meta_by_workflow[res.workflow_id] = (
+            list(extracted.extraction_quality_flags),
+            extracted.ocr_quality_report,
+        )
         return self._to_workflow_response(res, request_id=api_request_id)
 
     def get_workflow_status(
@@ -749,9 +892,11 @@ class AgentAPIService:
         rag_session_id: str | None,
         rag_session_token: str | None,
         api_request_id: str,
+        auth_session: Any | None = None,
     ) -> AgentWorkflowResponse:
         _, orch = self._require_agent_enabled()
-        sid, owner_id, _ = self._authorize_dev_session(
+        sid, owner_id, _ = self._authorize_actor(
+            auth_session=auth_session,
             agent_session_id=agent_session_id,
             agent_session_token=agent_session_token,
             rag_session_id=rag_session_id,
@@ -775,10 +920,12 @@ class AgentAPIService:
         rag_session_id: str | None,
         rag_session_token: str | None,
         api_request_id: str,
+        auth_session: Any | None = None,
     ) -> AgentWorkflowReviewResponse:
         """Return exact authorized outbound preview, SHA-256, checkpoint ID, and privacy warnings."""
         _, orch = self._require_agent_enabled()
-        sid, owner_id, _ = self._authorize_dev_session(
+        sid, owner_id, _ = self._authorize_actor(
+            auth_session=auth_session,
             agent_session_id=agent_session_id,
             agent_session_token=agent_session_token,
             rag_session_id=rag_session_id,
@@ -794,6 +941,67 @@ class AgentAPIService:
                 f"Workflow is in status={rt.agent_state.status!r} with no pending review checkpoint.",
             )
         pend = rt.agent_state.pending_human_approval
+        preview_text = str(pend.sanitized_preview or "")
+
+        if pend.gate_type in ("stage3_checkpoint_a", "stage3_checkpoint_b"):
+            cp_lit: Any = "A" if pend.gate_type == "stage3_checkpoint_a" else "B"
+            wf_child_id = rt.stage3_analysis_workflow_id or pend.reference_id
+            analysis_svc = orch.services.get_analysis_service()
+            try:
+                live_payload = analysis_svc.get_review_payload(wf_child_id, checkpoint=cp_lit)
+            except (WorkflowSessionExpiredError, KeyError, ValueError) as exc:
+                orch._delete_checkpoint_thread(rt.thread_id)
+                orch.runtime_store.remove(rt.workflow_id)
+                raise APIError(
+                    410,
+                    "STAGE3_CHILD_WORKFLOW_EXPIRED",
+                    "Associated Stage 3 analysis session expired or could not be found; start a new workflow.",
+                ) from exc
+            if live_payload:
+                preview_text = live_payload
+                if preview_text != pend.sanitized_preview:
+                    rt.agent_state.pending_human_approval = pend.model_copy(
+                        update={"sanitized_preview": preview_text}
+                    )
+        elif pend.gate_type == "stage3_classification_confirmation":
+            if not preview_text:
+                wf_child_id = rt.stage3_analysis_workflow_id or pend.reference_id
+                analysis_svc = orch.services.get_analysis_service()
+                try:
+                    preview_text = analysis_svc.get_review_payload(wf_child_id, checkpoint="A")
+                except (WorkflowSessionExpiredError, KeyError, ValueError) as exc:
+                    orch._delete_checkpoint_thread(rt.thread_id)
+                    orch.runtime_store.remove(rt.workflow_id)
+                    raise APIError(
+                        410,
+                        "STAGE3_CHILD_WORKFLOW_EXPIRED",
+                        "Associated Stage 3 analysis session expired; start a new workflow.",
+                    ) from exc
+        elif pend.gate_type == "stage4_rag_qa" and not preview_text:
+            if rt.stage4_qa_preparation is None:
+                orch._delete_checkpoint_thread(rt.thread_id)
+                orch.runtime_store.remove(rt.workflow_id)
+                raise APIError(410, "PREPARATION_MISSING", "Stage 4 Q&A preparation expired or is missing.")
+            preview_text = str(rt.stage4_qa_preparation.proposed_outbound_payload or "")
+        elif pend.gate_type == "adk_intent_interpretation" and not preview_text:
+            if rt.adk_prepared_request is None:
+                orch._delete_checkpoint_thread(rt.thread_id)
+                orch.runtime_store.remove(rt.workflow_id)
+                raise APIError(410, "PREPARATION_MISSING", "ADK intent preparation expired or is missing.")
+            preview_text = str(rt.adk_prepared_request.proposed_outbound_payload or "")
+
+        if pend.gate_type in (
+            "stage3_checkpoint_a",
+            "stage3_checkpoint_b",
+            "stage4_rag_qa",
+            "adk_intent_interpretation",
+        ) and not preview_text.strip():
+            raise APIError(
+                410,
+                "PREPARATION_MISSING",
+                "Exact sanitized outbound payload is unavailable; external authorization blocked cleanly.",
+            )
+
         remaining = (
             max(0.0, rt.approval_expires_at_monotonic - time.monotonic())
             if rt.approval_expires_at_monotonic is not None
@@ -806,7 +1014,7 @@ class AgentAPIService:
             checkpoint_id=pend.reference_id,
             permitted_operation=pend.permitted_operation,
             payload_sha256=pend.payload_sha256,
-            proposed_outbound_payload=pend.sanitized_preview,
+            proposed_outbound_payload=preview_text,
             suggested_label=pend.suggested_label,
             privacy_warnings=list(pend.privacy_warnings),
             blocking_concerns=list(pend.blocking_concerns),
@@ -830,10 +1038,20 @@ class AgentAPIService:
         if pend.gate_type in ("stage3_checkpoint_a", "stage3_checkpoint_b"):
             analysis_svc = orch.services.get_analysis_service()
             wf_id = rt.stage3_analysis_workflow_id or pend.reference_id
-            _, changed = analysis_svc.apply_additional_redactions(wf_id, caller_redactions=redactions)
-            if not changed:
-                return False
-            internal = analysis_svc._resolve_state(wf_id)
+            try:
+                _, changed = analysis_svc.apply_additional_redactions(wf_id, caller_redactions=redactions)
+                if not changed:
+                    return False
+                internal = analysis_svc._resolve_state(wf_id)
+            except (WorkflowSessionExpiredError, KeyError) as exc:
+                orch._delete_checkpoint_thread(rt.thread_id)
+                orch.runtime_store.remove(rt.workflow_id)
+                raise WorkflowSecurityError(
+                    "STAGE3_CHILD_WORKFLOW_EXPIRED",
+                    "Associated Stage 3 analysis session expired or could not be found.",
+                ) from exc
+            except InvalidWorkflowTransitionError as exc:
+                raise WorkflowSecurityError("INVALID_CHILD_WORKFLOW_STATE", str(exc)) from exc
             if pend.gate_type == "stage3_checkpoint_a" and internal.prepared_external is not None:
                 pe = internal.prepared_external
                 rt.agent_state.pending_human_approval = pend.model_copy(
@@ -927,11 +1145,13 @@ class AgentAPIService:
         rag_session_token: str | None,
         api_request_id: str,
         agent_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None,
     ) -> AgentWorkflowResponse:
         """Verify ownership, SHA-256 hash, concurrency, and execute approved or declined step."""
         ag_cfg, orch = self._require_agent_enabled()
-        sid, owner_id, _ = self._authorize_dev_session(
+        sid, owner_id, _ = self._authorize_actor(
+            auth_session=auth_session,
             agent_session_id=agent_session_id,
             agent_session_token=agent_session_token,
             rag_session_id=rag_session_id,
@@ -1029,6 +1249,25 @@ class AgentAPIService:
         except WorkflowSecurityError as exc:
             raise _map_security_error(exc) from exc
 
+        if self.auth_service is not None and res.status in (
+            "completed",
+            "partial_success",
+            "rejected",
+            "cancelled",
+            "failed",
+        ):
+            cls_label, masked_cnt, chunk_cnt, doc_id = self._extract_history_metrics(res)
+            self.auth_service.record_document_history(
+                owner_id=owner_id,
+                document_id=doc_id,
+                document_name=rt.document_name or "agent_workflow",
+                operation_type="agent_workflow",
+                document_category=cls_label,
+                processing_status=res.status,
+                pii_entities_masked=masked_cnt,
+                chunk_count=chunk_cnt,
+            )
+
         return self._to_workflow_response(res, request_id=api_request_id)
 
     def cancel_workflow(
@@ -1040,9 +1279,11 @@ class AgentAPIService:
         rag_session_id: str | None,
         rag_session_token: str | None,
         api_request_id: str,
+        auth_session: Any | None = None,
     ) -> AgentWorkflowCancelResponse:
         _, orch = self._require_agent_enabled()
-        sid, owner_id, _ = self._authorize_dev_session(
+        sid, owner_id, _ = self._authorize_actor(
+            auth_session=auth_session,
             agent_session_id=agent_session_id,
             agent_session_token=agent_session_token,
             rag_session_id=rag_session_id,

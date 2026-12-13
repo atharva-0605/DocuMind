@@ -449,11 +449,42 @@ class RAGQuestionAnsweringService:
             gen_ms = round((time.perf_counter() - t_gen) * 1000.0, 2)
         except (GenAIDisabledError, GenAIConfigurationError, GeminiInvocationError) as exc:
             gen_ms = round((time.perf_counter() - t_gen) * 1000.0, 2)
+            cat = getattr(exc, "failure_category", "unknown")
+            if isinstance(exc, GenAIDisabledError):
+                user_msg = (
+                    "AI service configuration unavailable (external Gemini generation is disabled). "
+                    "Authorized local retrieved evidence remains available for inspection without fabricated citations."
+                )
+            elif isinstance(exc, GenAIConfigurationError) or cat == "configuration_error":
+                user_msg = (
+                    "AI service configuration unavailable (invalid credentials or unavailable Gemini model). "
+                    "Authorized local retrieved evidence remains available for inspection."
+                )
+            elif cat == "quota_exhausted":
+                user_msg = (
+                    "API quota exhausted for Gemini answer generation. "
+                    "Authorized local retrieved evidence remains available for inspection."
+                )
+            elif cat == "rate_limited":
+                user_msg = (
+                    "API rate limit reached during Gemini answer generation. "
+                    "Authorized local retrieved evidence remains available; retry shortly."
+                )
+            elif cat == "timeout" or "timed out" in str(exc).lower():
+                user_msg = (
+                    "AI request timed out before answer synthesis completed. "
+                    "Authorized local retrieved evidence remains available for inspection."
+                )
+            else:
+                user_msg = (
+                    "AI service temporarily unavailable during answer generation. "
+                    "Authorized local retrieved evidence remains available without fabricated citations."
+                )
             warnings_out.append(f"genai_unavailable:{exc}")
             total_ms = round(ret_ms + (time.perf_counter() - t0) * 1000.0, 2)
             return RAGQuestionAnswerResponse(
                 question=prepared.sanitized_question,
-                answer="Gemini answer generation is currently disabled or unavailable.",
+                answer=user_msg,
                 answer_status="unavailable",
                 citations=[],
                 rejected_citations_count=0,

@@ -29,6 +29,8 @@ from ml.agents.schemas import (
     AgentWorkflowResult,
     MaskingModeLiteral,
     PendingHumanApprovalState,
+    WorkflowCapacityError,
+    WorkflowSecurityError,
 )
 from ml.agents.tools import AgentServiceContainer
 
@@ -36,18 +38,6 @@ _logger = logging.getLogger("docusafe.agents.workflow")
 _TERMINAL_STATUSES = frozenset(
     {"completed", "partial_success", "failed", "clarification_required", "cancelled"}
 )
-
-
-class WorkflowSecurityError(PermissionError):
-    """Raised on unauthorized cross-owner, missing-scope, or invalid-workflow access."""
-
-    def __init__(self, error_code: str, message: str) -> None:
-        self.error_code = error_code
-        super().__init__(message)
-
-
-class WorkflowCapacityError(RuntimeError):
-    """Raised when bounded concurrent workflow worker slots are saturated."""
 
 
 class AgentWorkflowOrchestrator:
@@ -108,15 +98,20 @@ class AgentWorkflowOrchestrator:
             self._reaper_thread.start()
             atexit.register(stop_ev.set)
 
+    def _discard_child_stage3(self, child_wf_id: str | None) -> None:
+        """Cleanly discard a linked Stage 3 child workflow session when present."""
+        if not child_wf_id:
+            return
+        try:
+            self.services.get_analysis_service().discard_session(child_wf_id)
+        except Exception:
+            pass
+
     def shutdown(self) -> None:
         """Stop background cleanup reaper and purge all transient workflow runtimes/checkpoints."""
         self._stop_reaper.set()
         for rt in self.runtime_store.all_runtimes():
-            if rt.stage3_analysis_workflow_id:
-                try:
-                    self.services.get_analysis_service().delete_session(rt.stage3_analysis_workflow_id)
-                except Exception:
-                    pass
+            self._discard_child_stage3(rt.stage3_analysis_workflow_id)
             self._delete_checkpoint_thread(rt.thread_id)
             self.runtime_store.remove(rt.workflow_id)
 
@@ -143,11 +138,7 @@ class AgentWorkflowOrchestrator:
                 and rt.approval_expires_at_monotonic is not None
                 and now > rt.approval_expires_at_monotonic
             ):
-                if rt.stage3_analysis_workflow_id:
-                    try:
-                        self.services.get_analysis_service().delete_session(rt.stage3_analysis_workflow_id)
-                    except Exception:
-                        pass
+                self._discard_child_stage3(rt.stage3_analysis_workflow_id)
                 self._delete_checkpoint_thread(rt.thread_id)
                 self.runtime_store.remove(rt.workflow_id)
                 removed += 1
@@ -205,11 +196,7 @@ class AgentWorkflowOrchestrator:
         assert res is not None
         if res.status in _TERMINAL_STATUSES:
             # Purge Stage 3 session and LangGraph checkpoint cleanly after terminal completion
-            if rt.stage3_analysis_workflow_id:
-                try:
-                    self.services.get_analysis_service().delete_session(rt.stage3_analysis_workflow_id)
-                except Exception:
-                    pass
+            self._discard_child_stage3(rt.stage3_analysis_workflow_id)
             self._delete_checkpoint_thread(rt.thread_id)
             self.runtime_store.scrub_sensitive_working_memory(rt)
             res = res.model_copy(update={"checkpoint_cleaned_up": True})
@@ -272,6 +259,7 @@ class AgentWorkflowOrchestrator:
         )
         evicted = self.runtime_store.put(rt)
         for old_rt in evicted:
+            self._discard_child_stage3(old_rt.stage3_analysis_workflow_id)
             self._delete_checkpoint_thread(old_rt.thread_id)
             self.runtime_store.scrub_sensitive_working_memory(old_rt)
 
@@ -301,7 +289,7 @@ class AgentWorkflowOrchestrator:
         approved: bool,
         expected_payload_sha256: str,
         manual_category_override: str | None = None,
-        confirm_semantic_suggestion: bool = True,
+        confirm_semantic_suggestion: bool | None = None,
     ) -> AgentWorkflowResult:
         """Resume an awaiting_approval workflow only after strict owner, TTL, and SHA-256 checks."""
         rt = self.runtime_store.get(workflow_id)
@@ -325,19 +313,24 @@ class AgentWorkflowOrchestrator:
         try:
             self._acquire_worker_slot()
             try:
+                resume_payload: dict[str, Any] = {
+                    "caller_owner_id": owner_id.strip(),
+                    "approved": bool(approved),
+                    "expected_payload_sha256": expected_payload_sha256.strip(),
+                    "manual_category_override": manual_category_override,
+                }
+                if confirm_semantic_suggestion is not None:
+                    resume_payload["confirm_semantic_suggestion"] = bool(confirm_semantic_suggestion)
                 out_state = self.graph.invoke(
-                    Command(
-                        resume={
-                            "caller_owner_id": owner_id.strip(),
-                            "approved": bool(approved),
-                            "expected_payload_sha256": expected_payload_sha256.strip(),
-                            "manual_category_override": manual_category_override,
-                            "confirm_semantic_suggestion": bool(confirm_semantic_suggestion),
-                        }
-                    ),
+                    Command(resume=resume_payload),
                     config={"configurable": {"thread_id": rt.thread_id}},
                 )
                 return self._extract_result_from_invoke(rt, out_state)
+            except WorkflowSecurityError as exc:
+                if exc.error_code in ("STAGE3_CHILD_WORKFLOW_EXPIRED", "STAGE3_CHILD_WORKFLOW_MISSING"):
+                    self._delete_checkpoint_thread(rt.thread_id)
+                    self.runtime_store.remove(rt.workflow_id)
+                raise
             finally:
                 self._worker_sem.release()
         finally:
@@ -355,11 +348,7 @@ class AgentWorkflowOrchestrator:
             rt.cancelled = True
             rt.agent_state.status = "cancelled"
             rt.agent_state.pending_human_approval = None
-            if rt.stage3_analysis_workflow_id:
-                try:
-                    self.services.get_analysis_service().delete_session(rt.stage3_analysis_workflow_id)
-                except Exception:
-                    pass
+            self._discard_child_stage3(rt.stage3_analysis_workflow_id)
             self._delete_checkpoint_thread(rt.thread_id)
             self.runtime_store.scrub_sensitive_working_memory(rt)
             res = AgentWorkflowResult(

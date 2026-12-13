@@ -263,10 +263,15 @@ class DocumentSummaryService:
         except GeminiInvocationError as exc:
             msg = str(exc)
             low = msg.lower()
+            cat = getattr(exc, "failure_category", "unknown")
             st: SummarizationStatusLiteral = (
                 "failed_timeout"
-                if "timed out" in low
-                else ("failed_invalid_output" if "schema" in low or "empty" in low else "unavailable")
+                if (cat == "timeout" or "timed out" in low)
+                else (
+                    "failed_invalid_output"
+                    if (cat == "invalid_response" or "schema" in low or "empty" in low)
+                    else "unavailable"
+                )
             )
             return DocumentSummaryResponse(
                 document_type=doc_type,
@@ -277,7 +282,7 @@ class DocumentSummaryService:
                 manual_review_required=True,
                 processing_time_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 authorization_sha256=verified_sha,
-                warnings=list(prepared_summary.privacy_warnings) + ["Gemini summarization failed cleanly; deterministic validation findings preserved."],
+                warnings=list(prepared_summary.privacy_warnings) + [f"Deterministic validation findings preserved; {msg}"],
                 blocker_reason=msg,
             )
 

@@ -14,6 +14,7 @@ from typing import Any, TypedDict
 from langgraph.types import interrupt
 
 from ml.genai.privacy import PrivacyAuthorizationError
+from ml.genai.workflow import InvalidWorkflowTransitionError, WorkflowSessionExpiredError
 from ml.rag import PreparedRAGAnswerRequest
 from ml.rag.database import DatabaseConfigurationError, DatabaseConnectionError
 from psycopg import Error as PsycopgError
@@ -28,6 +29,7 @@ from ml.agents.schemas import (
     MaskingModeLiteral,
     PendingHumanApprovalState,
     WorkflowIntentLiteral,
+    WorkflowSecurityError,
 )
 from ml.agents.tools import AgentArtifactStore
 
@@ -117,7 +119,18 @@ class TransientRuntimeStore:
         evicted: list[TransientWorkflowRuntime] = []
         with self._lock:
             while len(self._runtimes) >= self._max:
-                _, old = self._runtimes.popitem(last=False)
+                victim_key = next(
+                    (
+                        k
+                        for k, existing in self._runtimes.items()
+                        if existing.agent_state.status != "awaiting_approval"
+                    ),
+                    None,
+                )
+                if victim_key is not None:
+                    old = self._runtimes.pop(victim_key)
+                else:
+                    _, old = self._runtimes.popitem(last=False)
                 evicted.append(old)
             self._runtimes[rt.workflow_id] = rt
         return evicted
@@ -616,7 +629,8 @@ def make_graph_nodes(
         rt.consumed_gates.add(gate_token)
         approved = bool(resume_data.get("approved", False))
         manual_cat = resume_data.get("manual_category_override")
-        confirm_sem = bool(resume_data.get("confirm_semantic_suggestion", True))
+        raw_confirm = resume_data.get("confirm_semantic_suggestion")
+        confirm_sem = bool(raw_confirm) if raw_confirm is not None else False
 
         executed = list(lg_state.get("executed_tools", []))
 
@@ -704,13 +718,39 @@ def make_graph_nodes(
                 "status": "running",
             }
 
+        def _call_child_stage3(action_fn: Any) -> Any:
+            try:
+                return action_fn()
+            except WorkflowSessionExpiredError as exc:
+                rt.stage3_analysis_workflow_id = None
+                rt.agent_state.pending_human_approval = None
+                rt.agent_state.privacy_review_status.human_approval_granted = False
+                raise WorkflowSecurityError(
+                    "STAGE3_CHILD_WORKFLOW_EXPIRED",
+                    "Associated Stage 3 analysis session has expired; please launch a new workflow.",
+                ) from exc
+            except KeyError as exc:
+                rt.stage3_analysis_workflow_id = None
+                rt.agent_state.pending_human_approval = None
+                rt.agent_state.privacy_review_status.human_approval_granted = False
+                raise WorkflowSecurityError(
+                    "STAGE3_CHILD_WORKFLOW_MISSING",
+                    "Associated Stage 3 analysis session could not be found or was evicted.",
+                ) from exc
+            except InvalidWorkflowTransitionError as exc:
+                raise WorkflowSecurityError(
+                    "INVALID_CHILD_WORKFLOW_STATE",
+                    str(exc),
+                ) from exc
+
         if pend.gate_type == "stage3_checkpoint_a":
             analysis_svc = registry.services.get_analysis_service()
             wf_id = rt.stage3_analysis_workflow_id or pend.reference_id
             if not approved:
-                wf_resp = analysis_svc.decline_privacy_authorization(wf_id)
+                wf_resp = _call_child_stage3(lambda: analysis_svc.decline_privacy_authorization(wf_id))
                 rt.agent_state.privacy_review_status.human_approval_granted = False
                 rt.agent_state.pending_human_approval = None
+                rt.approval_expires_at_monotonic = None
                 rt.agent_state.warnings.extend(
                     w for w in wf_resp.warnings if w not in rt.agent_state.warnings
                 )
@@ -718,11 +758,13 @@ def make_graph_nodes(
                 rt.active_execution_ms += (time.perf_counter() - t0) * 1000.0
                 return {**lg_state, "needs_human_approval": False, "status": "partial_success"}
 
-            wf_resp = analysis_svc.resume_after_privacy_authorization(
-                wf_id,
-                reviewer_confirmed=True,
-                manual_document_type=manual_cat or rt.manual_category_override,
-                confirm_semantic_suggestion=confirm_sem,
+            wf_resp = _call_child_stage3(
+                lambda: analysis_svc.resume_after_privacy_authorization(
+                    wf_id,
+                    reviewer_confirmed=True,
+                    manual_document_type=manual_cat or rt.manual_category_override,
+                    confirm_semantic_suggestion=confirm_sem,
+                )
             )
             return _handle_stage3_response(
                 lg_state, rt, cfg, wf_resp, analysis_svc, executed, t0
@@ -732,12 +774,21 @@ def make_graph_nodes(
             analysis_svc = registry.services.get_analysis_service()
             wf_id = rt.stage3_analysis_workflow_id or pend.reference_id
             if not approved:
-                wf_resp = analysis_svc.confirm_classification(wf_id, confirm_suggested_label=False)
+                wf_resp = _call_child_stage3(
+                    lambda: analysis_svc.confirm_classification(wf_id, confirm_suggested_label=False)
+                )
             else:
-                wf_resp = analysis_svc.confirm_classification(
-                    wf_id,
-                    confirm_suggested_label=confirm_sem,
-                    manual_document_type=manual_cat or rt.manual_category_override,
+                eff_confirm = (
+                    bool(raw_confirm)
+                    if raw_confirm is not None
+                    else (False if (manual_cat or rt.manual_category_override) else True)
+                )
+                wf_resp = _call_child_stage3(
+                    lambda: analysis_svc.confirm_classification(
+                        wf_id,
+                        confirm_suggested_label=eff_confirm,
+                        manual_document_type=manual_cat or rt.manual_category_override,
+                    )
                 )
             return _handle_stage3_response(
                 lg_state, rt, cfg, wf_resp, analysis_svc, executed, t0
@@ -747,8 +798,9 @@ def make_graph_nodes(
             analysis_svc = registry.services.get_analysis_service()
             wf_id = rt.stage3_analysis_workflow_id or pend.reference_id
             if not approved:
-                wf_resp = analysis_svc.decline_summary_authorization(wf_id)
+                wf_resp = _call_child_stage3(lambda: analysis_svc.decline_summary_authorization(wf_id))
                 rt.agent_state.pending_human_approval = None
+                rt.approval_expires_at_monotonic = None
                 rt.agent_state.warnings.extend(
                     w for w in wf_resp.warnings if w not in rt.agent_state.warnings
                 )
@@ -756,12 +808,15 @@ def make_graph_nodes(
                 rt.active_execution_ms += (time.perf_counter() - t0) * 1000.0
                 return {**lg_state, "needs_human_approval": False, "status": "partial_success"}
 
-            wf_resp = analysis_svc.resume_for_summary(wf_id, reviewer_confirmed=True)
+            wf_resp = _call_child_stage3(
+                lambda: analysis_svc.resume_for_summary(wf_id, reviewer_confirmed=True)
+            )
             rt.operation_outputs["summary_result"] = (
                 wf_resp.document_summary.model_dump() if wf_resp.document_summary else None
             )
             rt.agent_state.privacy_review_status.human_approval_granted = True
             rt.agent_state.pending_human_approval = None
+            rt.approval_expires_at_monotonic = None
             rt.agent_state.warnings.extend(w for w in wf_resp.warnings if w not in rt.agent_state.warnings)
             final_st = "completed" if wf_resp.workflow_status == "completed" else "partial_success"
             rt.agent_state.status = final_st  # type: ignore[assignment]
@@ -848,15 +903,27 @@ def make_graph_nodes(
             rt.operation_outputs["validation_result"] = wf_resp.validation_result.model_dump()
 
         if wf_resp.workflow_status == "awaiting_classification_confirmation":
-            internal = analysis_svc._resolve_state(rt.stage3_analysis_workflow_id)
+            try:
+                internal = analysis_svc._resolve_state(rt.stage3_analysis_workflow_id)
+            except (WorkflowSessionExpiredError, KeyError) as exc:
+                raise WorkflowSecurityError(
+                    "STAGE3_CHILD_WORKFLOW_EXPIRED",
+                    "Associated Stage 3 analysis session expired or could not be found.",
+                ) from exc
             sugg = wf_resp.semantic_classification.suggested_label if wf_resp.semantic_classification else None
             base_sha = internal.prepared_external.payload_sha256 if internal.prepared_external else ("0" * 64)
+            base_preview = (
+                internal.prepared_external.sanitized_text
+                if internal.prepared_external is not None
+                else f"Semantic suggestion: {sugg or 'Unknown'}"
+            )
             rt.approval_expires_at_monotonic = time.monotonic() + float(cfg.approval_expiration_seconds)
             rt.agent_state.pending_human_approval = PendingHumanApprovalState(
                 gate_type="stage3_classification_confirmation",
                 reference_id=str(rt.stage3_analysis_workflow_id),
                 permitted_operation="confirm_classification_category",
                 payload_sha256=base_sha,
+                sanitized_preview=base_preview,
                 suggested_label=sugg,
                 privacy_warnings=list(wf_resp.warnings),
                 expires_in_seconds=float(cfg.approval_expiration_seconds),
@@ -872,16 +939,26 @@ def make_graph_nodes(
             }
 
         if wf_resp.workflow_status == "awaiting_summary_authorization" and rt.include_summary_checkpoint:
-            internal = analysis_svc._resolve_state(rt.stage3_analysis_workflow_id)
+            try:
+                internal = analysis_svc._resolve_state(rt.stage3_analysis_workflow_id)
+            except (WorkflowSessionExpiredError, KeyError) as exc:
+                raise WorkflowSecurityError(
+                    "STAGE3_CHILD_WORKFLOW_EXPIRED",
+                    "Associated Stage 3 analysis session expired before Checkpoint B preparation.",
+                ) from exc
             ps = internal.prepared_summary
-            assert ps is not None
+            if ps is None:
+                raise WorkflowSecurityError(
+                    "INVALID_CHILD_WORKFLOW_STATE",
+                    "Checkpoint B summary payload was not prepared cleanly.",
+                )
             rt.approval_expires_at_monotonic = time.monotonic() + float(cfg.approval_expiration_seconds)
             rt.agent_state.pending_human_approval = PendingHumanApprovalState(
                 gate_type="stage3_checkpoint_b",
                 reference_id=str(rt.stage3_analysis_workflow_id),
                 permitted_operation="summarization",
                 payload_sha256=ps.payload_sha256,
-                sanitized_preview=ps.combined_payload_text[:800],
+                sanitized_preview=ps.combined_payload_text,
                 privacy_warnings=list(ps.privacy_warnings),
                 blocking_concerns=list(ps.blocking_privacy_concerns),
                 expires_in_seconds=float(cfg.approval_expiration_seconds),
@@ -897,9 +974,10 @@ def make_graph_nodes(
             }
 
         rt.agent_state.pending_human_approval = None
+        rt.approval_expires_at_monotonic = None
         if wf_resp.workflow_status in ("completed", "awaiting_summary_authorization") and wf_resp.validation_result is not None:
             final_st = "completed"
-        elif wf_resp.workflow_status in ("partial_success", "unsupported_document"):
+        elif wf_resp.workflow_status in ("partial_success", "unsupported_document", "paused_external_unavailable"):
             final_st = "partial_success"
         else:
             final_st = "failed"

@@ -6,14 +6,20 @@ import asyncio
 import uuid
 from typing import Any
 
-from fastapi import Request
+from fastapi import Depends, Header, Request
 
 from backend.config import Settings, get_settings
 from backend.services.agent_service import AgentAPIService
+from backend.services.auth_service import (
+    AuthenticatedSession,
+    AuthService,
+    extract_bearer_token,
+)
 from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
 from backend.services.rag_service import RAGAPIService
+from backend.services.redaction_service import DocumentRedactionService
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -135,6 +141,49 @@ def get_agent_api_service(request: Request) -> AgentAPIService:
         svc.initialize_startup()
         request.app.state.agent_api_service = svc
     return svc
+
+
+def get_auth_service(request: Request) -> AuthService:
+    """Return singleton Stage 6 AuthService initialized during FastAPI lifespan."""
+    svc: AuthService | None = getattr(request.app.state, "auth_service", None)
+    if svc is None:  # pragma: no cover - defensive fallback if lifespan wasn't entered
+        svc = AuthService(get_app_settings(request))
+        request.app.state.auth_service = svc
+    return svc
+
+
+def get_redaction_service(request: Request) -> DocumentRedactionService:
+    """Return singleton local DocumentRedactionService initialized during FastAPI lifespan."""
+    svc: DocumentRedactionService | None = getattr(request.app.state, "redaction_service", None)
+    if svc is None:  # pragma: no cover - defensive fallback
+        svc = DocumentRedactionService(
+            get_app_settings(request),
+            pii_service=get_pii_service(request),
+            auth_service=get_auth_service(request),
+        )
+        request.app.state.redaction_service = svc
+    return svc
+
+
+def get_current_auth_session(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> AuthenticatedSession:
+    """Require a valid persistent user Bearer session token."""
+    return auth_service.authenticate_token(extract_bearer_token(authorization))
+
+
+def get_optional_auth_session(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    settings: Settings = Depends(get_app_settings),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> AuthenticatedSession | None:
+    """Resolve authenticated Bearer session or enforce legacy-dev gating when unauthenticated."""
+    if authorization is not None:
+        return auth_service.authenticate_token(extract_bearer_token(authorization))
+    if not settings.allow_legacy_dev_sessions:
+        return auth_service.authenticate_token(None)
+    return None
 
 
 def get_request_id(request: Request) -> str:

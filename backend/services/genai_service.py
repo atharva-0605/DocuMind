@@ -67,10 +67,14 @@ def _hash_token(token: str) -> str:
 
 @dataclass
 class _SessionSecurityMeta:
-    """Server-only workflow access-token digest and single-flight concurrency lock."""
+    """Server-only workflow access-token digest, user ownership, and single-flight concurrency lock."""
 
     token_sha256: str
+    owner_id: str | None = None
+    auth_session_id: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    extraction_quality_flags: list[str] = field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
     in_flight: bool = False
     cancelled: bool = False
 
@@ -221,12 +225,14 @@ class GenAIWorkflowService:
         *,
         model_service: ModelService,
         pii_service: PIIService,
+        auth_service: Any | None = None,
         genai_client_override: GeminiStructuredClient | None = None,
     ) -> None:
         disable_external_tracing_env()
         self.settings = settings
         self.model_service = model_service
         self.pii_service = pii_service
+        self.auth_service = auth_service
         self._genai_client_override = genai_client_override
         self._meta: dict[str, _SessionSecurityMeta] = {}
         self._workflow = DocumentAnalysisService(
@@ -293,9 +299,17 @@ class GenAIWorkflowService:
         self,
         workflow_id: str,
         workflow_token: str | None,
+        *,
+        auth_session: Any | None = None,
     ) -> tuple[_SessionSecurityMeta, Any]:
         if not _WORKFLOW_ID_RE.match(str(workflow_id or "")):
             raise InvalidDocumentError("INVALID_WORKFLOW_ID", "Invalid workflow identifier format.")
+        if auth_session is None and not self.settings.allow_legacy_dev_sessions:
+            raise APIError(
+                401,
+                "AUTHENTICATION_REQUIRED",
+                "Authentication is required to access workflow sessions.",
+            )
         try:
             state = self._workflow._resolve_state(workflow_id)
         except WorkflowSessionExpiredError as exc:
@@ -311,11 +325,36 @@ class GenAIWorkflowService:
         meta = self._meta.get(workflow_id)
         if meta is None or meta.cancelled:
             raise APIError(404, "WORKFLOW_NOT_FOUND", "Workflow session not found.")
+        if meta.owner_id is not None:
+            if auth_session is None:
+                raise APIError(
+                    401,
+                    "AUTHENTICATION_REQUIRED",
+                    "Authentication is required to access this workflow.",
+                )
+            if str(auth_session.user_id) != meta.owner_id:
+                raise APIError(
+                    403,
+                    "CROSS_USER_WORKFLOW_ACCESS",
+                    "Workflow belongs to a different authenticated user; access denied.",
+                )
         if not workflow_token or not workflow_token.strip():
             raise APIError(401, "MISSING_WORKFLOW_TOKEN", "X-Workflow-Token header is required.")
         if not hmac.compare_digest(_hash_token(workflow_token.strip()), meta.token_sha256):
             raise APIError(403, "INVALID_WORKFLOW_TOKEN", "Invalid workflow access token.")
         return meta, state
+
+    def invalidate_auth_session(self, session_id: str, _user_id: str) -> int:
+        """Purge transient Stage 3 workflows associated with an expired or revoked auth session."""
+        removed = 0
+        for wid, meta in list(self._meta.items()):
+            if meta.auth_session_id == session_id:
+                meta.cancelled = True
+                if not meta.in_flight:
+                    self._workflow.discard_session(wid)
+                    self._meta.pop(wid, None)
+                removed += 1
+        return removed
 
     def _to_http_status(
         self,
@@ -329,6 +368,7 @@ class GenAIWorkflowService:
             ttl_rem = self._workflow.get_session_expires_in_seconds(wf_resp.request_id)
         except Exception:
             ttl_rem = 0.0
+        meta = self._meta.get(wf_resp.request_id)
         return WorkflowStatusResponse(
             api_request_id=api_request_id,
             workflow_id=d["request_id"],
@@ -351,6 +391,8 @@ class GenAIWorkflowService:
             expires_in_seconds=ttl_rem,
             manual_review_required=True,
             production_approved=False,
+            extraction_quality_flags=(list(meta.extraction_quality_flags) if meta else []),
+            ocr_quality_report=(meta.ocr_quality_report if meta else None),
         )
 
     async def start_workflow_upload(
@@ -361,9 +403,16 @@ class GenAIWorkflowService:
         api_request_id: str,
         ocr_semaphore: asyncio.Semaphore,
         pii_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> WorkflowStartResponse:
         """Ingest multipart document upload, extract/classify/mask locally, and pause at Checkpoint A."""
+        if auth_session is None and not self.settings.allow_legacy_dev_sessions:
+            raise APIError(
+                401,
+                "AUTHENTICATION_REQUIRED",
+                "Authentication is required to start document analysis workflows.",
+            )
         _require_verified_bundle(self.model_service)
         if not self.model_service.is_ready:
             raise APIError(503, "OCR_UNAVAILABLE", "OCR service (Tesseract eng) is unavailable.")
@@ -407,8 +456,26 @@ class GenAIWorkflowService:
 
         token = secrets.token_urlsafe(32)
         self._prune_security_meta()
-        self._meta[wf_resp.request_id] = _SessionSecurityMeta(token_sha256=_hash_token(token))
+        self._meta[wf_resp.request_id] = _SessionSecurityMeta(
+            token_sha256=_hash_token(token),
+            owner_id=(str(auth_session.user_id) if auth_session is not None else None),
+            auth_session_id=(str(auth_session.session_id) if auth_session is not None else None),
+            extraction_quality_flags=list(extracted.extraction_quality_flags),
+            ocr_quality_report=extracted.ocr_quality_report,
+        )
         base = self._to_http_status(api_request_id, wf_resp)
+        if self.auth_service is not None and auth_session is not None:
+            masked_cnt = 0
+            if base.pii_masking_result:
+                masked_cnt = int(base.pii_masking_result.get("total_masked_entities", 0))
+            self.auth_service.record_document_history(
+                owner_id=str(auth_session.user_id),
+                document_name=extracted.filename,
+                operation_type="analysis",
+                document_category=base.selected_document_type,
+                processing_status=base.workflow_status,
+                pii_entities_masked=masked_cnt,
+            )
         _logger.info(
             "API workflow started request_id=%s workflow_id=%s status=%s",
             api_request_id,
@@ -426,9 +493,12 @@ class GenAIWorkflowService:
         workflow_id: str,
         workflow_token: str | None,
         api_request_id: str,
+        auth_session: Any | None = None,
     ) -> WorkflowStatusResponse:
         """Return current workflow state, completed steps, pending actions, and safe intermediate results."""
-        _, state = self._validate_and_authorize_session(workflow_id, workflow_token)
+        _, state = self._validate_and_authorize_session(
+            workflow_id, workflow_token, auth_session=auth_session
+        )
         wf_resp = self._workflow._build_response(state)
         return self._to_http_status(api_request_id, wf_resp)
 
@@ -438,9 +508,12 @@ class GenAIWorkflowService:
         workflow_id: str,
         workflow_token: str | None,
         api_request_id: str,
+        auth_session: Any | None = None,
     ) -> WorkflowReviewPayloadResponse:
         """Return exact proposed outbound payload and fingerprint for the active privacy checkpoint."""
-        _, state = self._validate_and_authorize_session(workflow_id, workflow_token)
+        _, state = self._validate_and_authorize_session(
+            workflow_id, workflow_token, auth_session=auth_session
+        )
 
         if state.workflow_status == "awaiting_privacy_review":
             assert state.prepared_external is not None
@@ -486,10 +559,13 @@ class GenAIWorkflowService:
         body: AuthorizeWorkflowRequest,
         api_request_id: str,
         genai_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> WorkflowStatusResponse:
         """Server-side authorization and non-blocking execution for Checkpoint A or Checkpoint B."""
-        meta, _ = self._validate_and_authorize_session(workflow_id, workflow_token)
+        meta, _ = self._validate_and_authorize_session(
+            workflow_id, workflow_token, auth_session=auth_session
+        )
         if meta.in_flight or meta.lock.locked():
             raise APIError(
                 409,
@@ -506,7 +582,9 @@ class GenAIWorkflowService:
                 )
             meta.in_flight = True
             try:
-                _, state = self._validate_and_authorize_session(workflow_id, workflow_token)
+                _, state = self._validate_and_authorize_session(
+                    workflow_id, workflow_token, auth_session=auth_session
+                )
                 self._sync_dependencies()
 
                 if state.workflow_status == "awaiting_privacy_review":
@@ -621,10 +699,13 @@ class GenAIWorkflowService:
         body: ConfirmClassificationRequest,
         api_request_id: str,
         genai_semaphore: asyncio.Semaphore,
+        auth_session: Any | None = None,
         active_workers: set[asyncio.Task[Any]] | None = None,
     ) -> WorkflowStatusResponse:
         """Confirm semantic fallback suggestion or set manual category before structured extraction."""
-        meta, _ = self._validate_and_authorize_session(workflow_id, workflow_token)
+        meta, _ = self._validate_and_authorize_session(
+            workflow_id, workflow_token, auth_session=auth_session
+        )
         if meta.in_flight or meta.lock.locked():
             raise APIError(
                 409,
@@ -641,7 +722,9 @@ class GenAIWorkflowService:
                 )
             meta.in_flight = True
             try:
-                _, state = self._validate_and_authorize_session(workflow_id, workflow_token)
+                _, state = self._validate_and_authorize_session(
+                    workflow_id, workflow_token, auth_session=auth_session
+                )
                 self._sync_dependencies()
                 if state.workflow_status != "awaiting_classification_confirmation":
                     raise APIError(
@@ -680,9 +763,12 @@ class GenAIWorkflowService:
         workflow_id: str,
         workflow_token: str | None,
         api_request_id: str,
+        auth_session: Any | None = None,
     ) -> WorkflowDeleteResponse:
         """Safely cancel and purge transient workflow state from process memory."""
-        meta, _ = self._validate_and_authorize_session(workflow_id, workflow_token)
+        meta, _ = self._validate_and_authorize_session(
+            workflow_id, workflow_token, auth_session=auth_session
+        )
         meta.cancelled = True
         self._workflow.discard_session(workflow_id)
         self._meta.pop(workflow_id, None)

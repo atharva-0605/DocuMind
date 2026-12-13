@@ -164,8 +164,143 @@ def initialize_database_schema(
                     ).format(schema=sql.Identifier(schema))
                 )
 
-    _logger.info("Initialized RAG PostgreSQL schema=%s vector_dim=%d", schema, dim)
+                # Versioned non-destructive migration tracking (v1: RAG base, v2: Stage 6 Auth + Document History)
+                cur.execute(
+                    sql.SQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (
+                            version INTEGER PRIMARY KEY,
+                            migration_name TEXT NOT NULL,
+                            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        """
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        """
+                        INSERT INTO {schema}.schema_migrations (version, migration_name)
+                        VALUES (1, 'stage4_documents_and_chunks')
+                        ON CONFLICT (version) DO NOTHING;
+                        """
+                    ).format(schema=sql.Identifier(schema))
+                )
+
+                # Migration v2: Users, Auth Sessions, and Persistent Document History
+                cur.execute(
+                    sql.SQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS {schema}.users (
+                            user_id UUID PRIMARY KEY,
+                            full_name TEXT NOT NULL CHECK (char_length(trim(full_name)) >= 2 AND char_length(full_name) <= 120),
+                            email TEXT NOT NULL CHECK (char_length(trim(email)) >= 5 AND char_length(email) <= 254),
+                            normalized_email TEXT NOT NULL UNIQUE,
+                            password_hash TEXT NOT NULL CHECK (char_length(password_hash) >= 20),
+                            account_status TEXT NOT NULL DEFAULT 'active' CHECK (account_status IN ('active', 'disabled')),
+                            preferences JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        """
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS {schema}.auth_sessions (
+                            session_id TEXT PRIMARY KEY,
+                            user_id UUID NOT NULL REFERENCES {schema}.users(user_id) ON DELETE CASCADE,
+                            token_digest TEXT NOT NULL UNIQUE CHECK (char_length(token_digest) = 64),
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            expires_at TIMESTAMPTZ NOT NULL,
+                            revoked_at TIMESTAMPTZ NULL
+                        );
+                        """
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS {schema}.document_history (
+                            history_id TEXT PRIMARY KEY,
+                            user_id UUID NOT NULL REFERENCES {schema}.users(user_id) ON DELETE CASCADE,
+                            document_id TEXT NULL REFERENCES {schema}.documents(document_id) ON DELETE SET NULL,
+                            document_name TEXT NOT NULL CHECK (char_length(trim(document_name)) >= 1),
+                            operation_type TEXT NOT NULL CHECK (
+                                operation_type IN (
+                                    'classification', 'pii_masking', 'analysis',
+                                    'rag_index', 'rag_qa', 'agent_workflow', 'document_delete'
+                                )
+                            ),
+                            document_category TEXT NOT NULL CHECK (
+                                document_category IN ('Invoice', 'Receipt', 'Resume', 'Letter', 'Form', 'Unknown')
+                            ),
+                            processing_status TEXT NOT NULL CHECK (char_length(trim(processing_status)) >= 1),
+                            pii_entities_masked INTEGER NOT NULL DEFAULT 0 CHECK (pii_entities_masked >= 0),
+                            chunk_count INTEGER NOT NULL DEFAULT 0 CHECK (chunk_count >= 0),
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        """
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        "CREATE INDEX IF NOT EXISTS idx_users_normalized_email ON {schema}.users (normalized_email);"
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        "CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_active ON {schema}.auth_sessions (user_id, expires_at DESC);"
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        "CREATE INDEX IF NOT EXISTS idx_auth_sessions_token_digest ON {schema}.auth_sessions (token_digest);"
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        "CREATE INDEX IF NOT EXISTS idx_document_history_user_created ON {schema}.document_history (user_id, created_at DESC);"
+                    ).format(schema=sql.Identifier(schema))
+                )
+                cur.execute(
+                    sql.SQL(
+                        """
+                        INSERT INTO {schema}.schema_migrations (version, migration_name)
+                        VALUES (2, 'stage6_auth_users_sessions_and_history')
+                        ON CONFLICT (version) DO NOTHING;
+                        """
+                    ).format(schema=sql.Identifier(schema))
+                )
+
+    _logger.info("Initialized RAG + Auth PostgreSQL schema=%s vector_dim=%d", schema, dim)
     return check_database_readiness(settings=cfg, dsn=dsn, schema_name=schema)
+
+
+def get_applied_migrations(
+    *,
+    settings: RAGSettings | None = None,
+    dsn: str | None = None,
+    schema_name: str | None = None,
+) -> list[dict[str, object]]:
+    """Return applied versioned schema migrations without leaking credentials."""
+    cfg = settings or resolve_rag_settings()
+    schema = _validate_identifier(schema_name or cfg.db_schema)
+    with get_db_connection(settings=cfg, dsn=dsn, register_pgvector=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                sql.SQL(
+                    "SELECT version, migration_name, applied_at FROM {schema}.schema_migrations ORDER BY version ASC;"
+                ).format(schema=sql.Identifier(schema))
+            )
+            return [
+                {
+                    "version": int(row[0]),
+                    "migration_name": str(row[1]),
+                    "applied_at": row[2].isoformat(),
+                }
+                for row in cur.fetchall()
+            ]
 
 
 def check_database_readiness(

@@ -1,10 +1,12 @@
-"""Standardized Pydantic request and response schemas for DocuSafe AI API."""
+"""Standardized Pydantic request and response schemas for DocuMind API."""
 
 from __future__ import annotations
 
+from datetime import datetime
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 CONFIDENCE_DISCLAIMER = (
@@ -103,6 +105,12 @@ class ClassificationResponse(BaseModel):
     page_count: int | None = None
     processing_time_ms: float = Field(ge=0.0)
     confidence_disclaimer: str = CONFIDENCE_DISCLAIMER
+    structural_conflict_detected: bool = False
+    conflicting_evidence: list[str] = Field(default_factory=list)
+    structural_advisory_note: str | None = None
+    structural_assessment: dict[str, Any] | None = None
+    extraction_quality_flags: list[str] = Field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
 
 
 class BatchDocumentResult(BaseModel):
@@ -125,6 +133,11 @@ class BatchDocumentResult(BaseModel):
     page_count: int | None = None
     processing_time_ms: float = Field(ge=0.0)
     confidence_disclaimer: str = CONFIDENCE_DISCLAIMER
+    structural_conflict_detected: bool = False
+    conflicting_evidence: list[str] = Field(default_factory=list)
+    structural_advisory_note: str | None = None
+    extraction_quality_flags: list[str] = Field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
     error_code: str | None = None
     error_message: str | None = None
 
@@ -348,6 +361,10 @@ class DocumentClassificationSummary(BaseModel):
     review_status: ReviewStatusType
     model_version: str
     confidence_disclaimer: str = CONFIDENCE_DISCLAIMER
+    structural_conflict_detected: bool = False
+    conflicting_evidence: list[str] = Field(default_factory=list)
+    structural_advisory_note: str | None = None
+    structural_assessment: dict[str, Any] | None = None
 
 
 class DocumentPIIMaskingSummary(BaseModel):
@@ -389,6 +406,8 @@ class DocumentProcessResponse(BaseModel):
     processing_time_ms: float = Field(ge=0.0)
     classification_time_ms: float = Field(ge=0.0)
     pii_processing_time_ms: float = Field(ge=0.0)
+    extraction_quality_flags: list[str] = Field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
 
 
 # --- Stage 3: GenAI Resumable Document Analysis API Schemas ---
@@ -510,6 +529,8 @@ class WorkflowStatusResponse(BaseModel):
     anonymization_disclaimer: str = PRIVACY_REVIEW_DISCLAIMER
     manual_review_required: Literal[True] = True
     production_approved: Literal[False] = False
+    extraction_quality_flags: list[str] = Field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
 
 
 class WorkflowStartResponse(WorkflowStatusResponse):
@@ -628,6 +649,8 @@ class RAGDocumentIndexResponse(BaseModel):
     privacy_warnings: list[str] = Field(default_factory=list)
     processing_time_ms: float = Field(ge=0.0)
     production_approved: Literal[False] = False
+    extraction_quality_flags: list[str] = Field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
 
 
 class RAGDocumentListResponse(BaseModel):
@@ -980,6 +1003,8 @@ class AgentWorkflowResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
     checkpoint_cleaned_up: bool = False
     production_approved: Literal[False] = False
+    extraction_quality_flags: list[str] = Field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
 
 
 class AgentWorkflowReviewResponse(BaseModel):
@@ -1030,8 +1055,8 @@ class AgentWorkflowResumeRequest(BaseModel):
         description="Optional explicit document category correction.",
     )
     confirm_semantic_suggestion: bool = Field(
-        default=True,
-        description="Whether to confirm the Stage 3 semantic classification suggestion.",
+        default=False,
+        description="Whether to confirm the Stage 3 semantic classification suggestion (never auto-confirmed unless requested).",
     )
     additional_redactions: list[str] = Field(
         default_factory=list,
@@ -1049,3 +1074,342 @@ class AgentWorkflowCancelResponse(BaseModel):
     checkpoint_cleaned_up: bool
     message: str
     production_approved: Literal[False] = False
+
+
+# =====================================================================
+# Stage 6 — Phase 6.2 Authentication, Sessions, & Persistent History
+# =====================================================================
+
+_SIMPLE_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _normalize_and_validate_email(value: str) -> str:
+    cleaned = str(value or "").strip().lower()
+    if not cleaned or len(cleaned) > 254 or not _SIMPLE_EMAIL_RE.match(cleaned):
+        raise ValueError("Enter a valid email address.")
+    return cleaned
+
+
+class AuthRegisterRequest(BaseModel):
+    """User registration request payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=8, max_length=1024)
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: str) -> str:
+        cleaned = " ".join(str(v or "").split())
+        if len(cleaned) < 2:
+            raise ValueError("Full name must be at least 2 characters.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def _clean_email(cls, v: str) -> str:
+        return _normalize_and_validate_email(v)
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password_strength(cls, v: str) -> str:
+        if not v or len(v) < 8:
+            raise ValueError("Password must be at least 8 characters.")
+        if not v.strip():
+            raise ValueError("Password cannot be only whitespace.")
+        return v
+
+
+class AuthLoginRequest(BaseModel):
+    """User sign-in request payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=1, max_length=1024)
+
+    @field_validator("email")
+    @classmethod
+    def _clean_email(cls, v: str) -> str:
+        return _normalize_and_validate_email(v)
+
+
+class AuthProfileUpdateRequest(BaseModel):
+    """Authenticated user profile and preferences update payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    preferences: dict[str, Any] | None = Field(default=None)
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_optional_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = " ".join(str(v).split())
+        if len(cleaned) < 2:
+            raise ValueError("Full name must be at least 2 characters.")
+        return cleaned
+
+
+class AuthChangePasswordRequest(BaseModel):
+    """Password change request requiring current password verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(..., min_length=1, max_length=1024)
+    new_password: str = Field(..., min_length=8, max_length=1024)
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_new_password(cls, v: str) -> str:
+        if not v or len(v) < 8:
+            raise ValueError("New password must be at least 8 characters.")
+        if not v.strip():
+            raise ValueError("New password cannot be only whitespace.")
+        return v
+
+
+class AuthUserProfileSchema(BaseModel):
+    """Authenticated user representation safe for API & UI consumption."""
+
+    user_id: str
+    full_name: str
+    email: str
+    account_status: str
+    preferences: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
+
+
+class AuthSessionResponse(BaseModel):
+    """Authenticated session response returned on registration or login."""
+
+    request_id: str
+    session_id: str
+    access_token: str
+    token_type: Literal["Bearer"] = "Bearer"
+    expires_in_seconds: float = Field(gt=0.0)
+    expires_at: datetime
+    user: AuthUserProfileSchema
+
+
+class AuthLogoutResponse(BaseModel):
+    """Logout confirmation response."""
+
+    request_id: str
+    logged_out: bool
+    session_id: str
+    message: str
+
+
+class AuthChangePasswordResponse(BaseModel):
+    """Confirmation that password changed and existing sessions were revoked."""
+
+    request_id: str
+    password_changed: bool
+    revoked_sessions_count: int = Field(ge=0)
+    reauthentication_required: Literal[True] = True
+    message: str
+
+
+class DashboardCategoryStatSchema(BaseModel):
+    """Real category breakdown item computed from PostgreSQL documents."""
+
+    category: str
+    document_count: int = Field(ge=0)
+    chunk_count: int = Field(ge=0)
+
+
+class DashboardDocumentItemSchema(BaseModel):
+    """Persistent indexed document summary row scoped to the authenticated user."""
+
+    document_id: str
+    document_name: str
+    document_category: str
+    chunk_count: int = Field(ge=0)
+    created_at: datetime | None = None
+
+
+class DashboardHistoryItemSchema(BaseModel):
+    """Persistent document processing history event scoped to the authenticated user."""
+
+    history_id: str
+    document_id: str | None = None
+    document_name: str
+    operation_type: str
+    document_category: str
+    processing_status: str
+    pii_entities_masked: int = Field(ge=0)
+    chunk_count: int = Field(ge=0)
+    created_at: datetime
+
+
+class DashboardSummaryResponse(BaseModel):
+    """Real authenticated workspace statistics queried from PostgreSQL."""
+
+    request_id: str
+    user_id: str
+    total_documents: int = Field(ge=0)
+    total_chunks: int = Field(ge=0)
+    total_history_events: int = Field(ge=0)
+    total_pii_entities_masked: int = Field(default=0, ge=0)
+    categories: list[DashboardCategoryStatSchema] = Field(default_factory=list)
+    recent_documents: list[DashboardDocumentItemSchema] = Field(default_factory=list)
+    recent_history: list[DashboardHistoryItemSchema] = Field(default_factory=list)
+    backend_ready: bool = True
+    database_ready: bool = True
+    production_approved: Literal[False] = False
+
+
+# --- Stage 6 Phase 6.5.3.2: Permanent PDF & Image Redaction Schemas ---
+
+
+RedactionExportFormatLiteral = Literal["auto", "pdf", "png", "tiff"]
+
+
+class RedactionRegionSchema(BaseModel):
+    """Privacy-safe bounding box & metadata for a reviewable auto-detected or manual redaction region."""
+
+    region_id: str
+    page: int = Field(ge=1)
+    entity_category: str
+    base_label: str
+    bbox_norm: list[float] = Field(min_length=4, max_length=4)
+    rects_norm: list[list[float]] = Field(default_factory=list)
+    source: Literal["auto", "manual"]
+    detection_method: str
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    selected: bool = True
+    localized: bool = True
+    localization_warning: str | None = None
+    multiline: bool = False
+    char_start: int | None = None
+    char_end: int | None = None
+    note: str | None = None
+
+
+class ManualRedactionBoxInput(BaseModel):
+    """Normalized [x0, y0, x1, y1] rectangular region manually specified by the reviewer."""
+
+    page: int = Field(ge=1)
+    x0_norm: float = Field(ge=0.0, le=1.0)
+    y0_norm: float = Field(ge=0.0, le=1.0)
+    x1_norm: float = Field(ge=0.0, le=1.0)
+    y1_norm: float = Field(ge=0.0, le=1.0)
+    entity_category: str = Field(default="MANUAL_REDACTED", max_length=40)
+    note: str | None = Field(default=None, max_length=120)
+
+
+class RedactionRegionUpdateRequest(BaseModel):
+    """Update region selections, add manual rectangular boxes, or remove existing boxes."""
+
+    selected_region_ids: list[str] | None = Field(
+        default=None,
+        description="Optional full list of region_ids that should be selected (replaces prior selections).",
+    )
+    select_all: bool | None = Field(
+        default=None,
+        description="Optional bulk toggle selecting or deselecting all regions.",
+    )
+    add_manual_boxes: list[ManualRedactionBoxInput] = Field(default_factory=list)
+    remove_region_ids: list[str] = Field(default_factory=list)
+
+
+class RedactionVerificationReportSchema(BaseModel):
+    """Independent post-export integrity verification summary (never guarantees missed-PII absence)."""
+
+    verified: bool
+    verification_status: Literal["verified", "failed"]
+    selected_regions_count: int = Field(ge=0)
+    all_document_pii_guaranteed_removed: Literal[False] = False
+    failures: list[str] = Field(default_factory=list)
+    affected_pages_requiring_raster: list[int] = Field(default_factory=list)
+    checks: dict[str, Any] = Field(default_factory=dict)
+    guarantee_notice: str
+
+
+class RedactionSummarySchema(BaseModel):
+    """Aggregated non-sensitive counts for the document redaction workspace."""
+
+    total_detected_entities: int = Field(ge=0)
+    total_localized_regions: int = Field(ge=0)
+    selected_regions_count: int = Field(ge=0)
+    manual_regions_count: int = Field(ge=0)
+    unresolved_detections_count: int = Field(ge=0)
+    pages_processed: int = Field(ge=0)
+
+
+class RedactionSessionResponse(BaseModel):
+    """Privacy-safe response describing a stateful local document redaction session."""
+
+    request_id: str
+    redaction_id: str
+    filename: str
+    file_format: str
+    extraction_method: str
+    page_count: int = Field(ge=1)
+    original_sha256: str
+    plan_sha256: str
+    review_version: int = Field(ge=1)
+    supported_export_formats: list[str] = Field(default_factory=list)
+    default_export_format: str
+    regions: list[RedactionRegionSchema] = Field(default_factory=list)
+    unresolved_entities: list[dict[str, Any]] = Field(default_factory=list)
+    summary: RedactionSummarySchema
+    download_ready: bool = False
+    export_format: str | None = None
+    export_filename: str | None = None
+    export_mime_type: str | None = None
+    export_mode: str | None = None
+    verification_report: RedactionVerificationReportSchema | None = None
+    extraction_quality_flags: list[str] = Field(default_factory=list)
+    ocr_quality_report: dict[str, Any] | None = None
+    warnings: list[str] = Field(default_factory=list)
+    expires_in_seconds: float = Field(ge=0.0)
+    review_notice: str = (
+        "Automatic detection may miss sensitive information. Review every page, verify manual or "
+        "unresolved entries, and inspect previews before generating or sharing the redacted file."
+    )
+    local_only: Literal[True] = True
+    production_approved: Literal[False] = False
+
+
+class RedactionGenerateRequest(BaseModel):
+    """Explicit confirmation payload bound to exact document and redaction-plan SHA-256 digests."""
+
+    confirmed: bool = Field(..., description="Must be True to explicitly confirm permanent redaction.")
+    expected_original_sha256: str = Field(..., min_length=64, max_length=64)
+    expected_plan_sha256: str = Field(..., min_length=64, max_length=64)
+    export_format: RedactionExportFormatLiteral = "auto"
+
+
+class RedactionGenerateResponse(BaseModel):
+    """Outcome of permanent local redaction generation and independent verification."""
+
+    request_id: str
+    redaction_id: str
+    review_version: int = Field(ge=1)
+    plan_sha256: str
+    download_ready: bool
+    export_format: str
+    export_filename: str
+    export_mime_type: str
+    export_mode: str
+    export_bytes_len: int = Field(ge=0)
+    verification_report: RedactionVerificationReportSchema
+    processing_time_ms: float = Field(ge=0.0)
+    local_only: Literal[True] = True
+    production_approved: Literal[False] = False
+
+
+class RedactionDeleteResponse(BaseModel):
+    """Confirmation of transient redaction session cancellation and memory wipe."""
+
+    request_id: str
+    redaction_id: str
+    cleared: bool = True
+    message: str

@@ -1,4 +1,4 @@
-"""Application settings and operational limits for DocuSafe AI local API."""
+"""Application settings and operational limits for DocuMind local API."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "DocuSafe AI — Document Classification & PII Protection API"
+    app_name: str = "DocuMind — Intelligent Document Management & Privacy Protection"
     app_version: str = "0.2.0"
     api_prefix: str = "/api/v1"
 
@@ -79,6 +79,15 @@ class Settings(BaseSettings):
     # Stage 5 Agentic workflow bounded concurrency & session settings
     max_concurrent_agents: int = Field(default=2, ge=1, le=4)
     agent_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0)
+
+    # Stage 6 Phase 6.2 Persistent Authentication & Ownership Security Settings
+    auth_session_ttl_seconds: float = Field(default=3600.0, gt=60.0, le=86400.0)
+    auth_login_rate_limit_attempts: int = Field(default=5, ge=2, le=50)
+    auth_login_rate_limit_window_seconds: float = Field(default=60.0, gt=5.0, le=3600.0)
+    allow_legacy_dev_sessions: bool = Field(
+        default=False,
+        validation_alias="ALLOW_LEGACY_DEV_SESSIONS",
+    )
 
     @field_validator("pii_model_dir", mode="before")
     @classmethod

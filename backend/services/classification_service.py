@@ -70,6 +70,8 @@ def _build_classification_response(
     extraction_method: str,
     page_count: int | None,
     processing_time_ms: float,
+    extraction_quality_flags: list[str] | None = None,
+    ocr_quality_report: dict[str, Any] | None = None,
 ) -> ClassificationResponse:
     fam_raw = pred.get("document_familiarity")
     fam_schema = DocumentFamiliaritySchema(**fam_raw) if fam_raw is not None else None
@@ -96,6 +98,12 @@ def _build_classification_response(
         page_count=page_count,
         processing_time_ms=round(processing_time_ms, 2),
         confidence_disclaimer=CONFIDENCE_DISCLAIMER,
+        structural_conflict_detected=bool(pred.get("structural_conflict_detected", False)),
+        conflicting_evidence=list(pred.get("conflicting_evidence") or []),
+        structural_advisory_note=pred.get("structural_advisory_note"),
+        structural_assessment=pred.get("structural_assessment"),
+        extraction_quality_flags=list(extraction_quality_flags or []),
+        ocr_quality_report=ocr_quality_report,
     )
 
 
@@ -170,6 +178,8 @@ async def classify_uploaded_document(
         extraction_method=extracted.extraction_method,
         page_count=extracted.page_count,
         processing_time_ms=elapsed_ms,
+        extraction_quality_flags=list(extracted.extraction_quality_flags),
+        ocr_quality_report=extracted.ocr_quality_report,
     )
 
 
@@ -230,6 +240,8 @@ async def classify_uploaded_batch(
                 extraction_method=extracted.extraction_method,
                 page_count=extracted.page_count,
                 processing_time_ms=item_ms,
+                extraction_quality_flags=list(extracted.extraction_quality_flags),
+                ocr_quality_report=extracted.ocr_quality_report,
             )
             if single_res.accepted:
                 accepted_count += 1
@@ -255,6 +267,11 @@ async def classify_uploaded_batch(
                     page_count=single_res.page_count,
                     processing_time_ms=single_res.processing_time_ms,
                     confidence_disclaimer=single_res.confidence_disclaimer,
+                    structural_conflict_detected=single_res.structural_conflict_detected,
+                    conflicting_evidence=single_res.conflicting_evidence,
+                    structural_advisory_note=single_res.structural_advisory_note,
+                    extraction_quality_flags=single_res.extraction_quality_flags,
+                    ocr_quality_report=single_res.ocr_quality_report,
                 )
             )
         except PayloadTooLargeError as exc:

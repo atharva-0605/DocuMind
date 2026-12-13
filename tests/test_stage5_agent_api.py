@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from langchain_core.runnables import RunnableLambda
 from psycopg import sql
 
+from backend.config import Settings
 from backend.main import create_app
 from backend.services.agent_service import AgentAPIService
 from ml.agents import ADKIntentRecommendationOutput, AgentSettings
@@ -165,7 +166,7 @@ def isolated_agent_api_env() -> Iterator[tuple[Any, _FakeAPIStructuredModel, lis
             reasoning="User wants combined analysis with privacy review.",
         )
 
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     agent_cfg = AgentSettings(_env_file=None, agent_enabled=True, adk_enabled=True)
     with TestClient(app) as client:
         # Configure overrides cleanly on lifespan-initialized services
@@ -207,7 +208,7 @@ def isolated_agent_api_env() -> Iterator[tuple[Any, _FakeAPIStructuredModel, lis
 
 def test_agent_disabled_default_readiness_and_openapi() -> None:
     """Verify AGENT_ENABLED=false default blocks agent workflows while preserving Stage 1-4 readiness."""
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         app.state.agent_api_service._agent_settings_override = AgentSettings(
             _env_file=None, agent_enabled=False, adk_enabled=False

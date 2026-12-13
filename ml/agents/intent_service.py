@@ -259,18 +259,23 @@ class ADKIntentService:
             authorized=True,
         )
         if adk_res.status != "completed" or adk_res.recommendation is None:
+            fallback_msg = adk_res.fallback_reason or (
+                "ADK intent interpretation did not return a usable plan."
+            )
+            if "Explicit Operation Selection" not in fallback_msg and adk_res.status != "disabled":
+                fallback_msg = (
+                    f"{fallback_msg} You can continue immediately via Explicit Operation Selection "
+                    "(or specify a direct workflow keyword such as combined_document_analysis)."
+                )
             return ValidatedADKIntentOutcome(
                 authorized=True,
                 adk_invoked=adk_res.status not in ("disabled", "unauthorized"),
                 adk_status=adk_res.status,
                 clarification_needed=True,
-                clarification_message=(
-                    adk_res.fallback_reason
-                    or "ADK intent interpretation unavailable; please provide an explicit workflow intent."
-                ),
+                clarification_message=fallback_msg,
                 model_name=adk_res.model_name,
                 elapsed_ms=adk_res.elapsed_ms,
-                warnings=[f"adk_fallback:{adk_res.fallback_reason or adk_res.status}"],
+                warnings=[f"adk_fallback:{adk_res.status}:{adk_res.fallback_reason or adk_res.status}"],
             )
 
         return self.validate_recommendation(

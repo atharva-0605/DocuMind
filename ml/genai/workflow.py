@@ -125,6 +125,10 @@ class WorkflowStage1Classification(BaseModel):
     rejection_reasons: list[str] = Field(default_factory=list)
     manual_review_recommended: bool
     model_version: str
+    structural_conflict_detected: bool = False
+    conflicting_evidence: list[str] = Field(default_factory=list)
+    structural_advisory_note: str | None = None
+    structural_assessment: dict[str, Any] | None = None
 
 
 class WorkflowSemanticClassification(BaseModel):
@@ -281,8 +285,18 @@ def _is_genai_unavailable_blocker(blocker_reason: str | None) -> bool:
             "timed out",
             "rate",
             "quota",
-            "503",
+            "exhausted",
+            "configuration",
+            "connection",
+            "not found",
+            "401",
+            "403",
+            "404",
             "429",
+            "500",
+            "502",
+            "503",
+            "504",
             "langchain-google-genai",
         )
     )
@@ -361,8 +375,29 @@ class DocumentAnalysisService:
         if state.request_id in self._sessions:
             self._sessions.move_to_end(state.request_id)
         self._sessions[state.request_id] = state
+        # Prefer evicting terminal sessions before active awaiting_* sessions so live HITL workflows persist cleanly
+        terminal_statuses = {
+            "completed",
+            "completed_with_warnings",
+            "partial_success",
+            "rejected",
+            "cancelled",
+            "failed",
+            "unsupported_document",
+        }
         while len(self._sessions) > self._max_transient_sessions:
-            self._sessions.popitem(last=False)
+            victim_key = next(
+                (
+                    k
+                    for k, st in self._sessions.items()
+                    if k != state.request_id and st.workflow_status in terminal_statuses
+                ),
+                None,
+            )
+            if victim_key is not None:
+                self._sessions.pop(victim_key, None)
+            else:
+                self._sessions.popitem(last=False)
 
     def _resolve_state(self, state_or_id: WorkflowState | str) -> WorkflowState:
         if isinstance(state_or_id, WorkflowState):
@@ -613,8 +648,16 @@ class DocumentAnalysisService:
             rejection_reasons=[str(r) for r in s1_pred.get("rejection_reasons", [])],
             manual_review_recommended=bool(s1_pred.get("manual_review_recommended", True)),
             model_version=str(s1_pred["model_version"]),
+            structural_conflict_detected=bool(s1_pred.get("structural_conflict_detected", False)),
+            conflicting_evidence=[str(r) for r in s1_pred.get("conflicting_evidence", [])],
+            structural_advisory_note=s1_pred.get("structural_advisory_note"),
+            structural_assessment=s1_pred.get("structural_assessment"),
         )
-        if state.original_classification.accepted and state.original_classification.final_label in SUPPORTED_DOCUMENT_TYPES:
+        if (
+            state.original_classification.accepted
+            and state.original_classification.final_label in SUPPORTED_DOCUMENT_TYPES
+            and not state.original_classification.structural_conflict_detected
+        ):
             state.selected_document_type = state.original_classification.final_label
             state.classification_source = "stage1_ml_accepted"
         else:

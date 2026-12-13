@@ -86,7 +86,7 @@ def _docusafe_temp_files() -> set[str]:
 
 def test_health_ready_model_info_and_openapi_routes() -> None:
     """Verify startup loading once, health/ready/model info payloads, CORS, and OpenAPI routes."""
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         svc_first = app.state.model_service
         assert svc_first.is_ready is True
@@ -134,7 +134,7 @@ def test_model_startup_failure_modes_without_v1_fallback(tmp_path: Path) -> None
     # 1. Missing artifacts directory
     missing_dir = tmp_path / "empty_models"
     missing_dir.mkdir()
-    app_missing = create_app(Settings(models_dir=missing_dir))
+    app_missing = create_app(Settings(models_dir=missing_dir, allow_legacy_dev_sessions=True))
     with TestClient(app_missing) as client:
         assert client.get("/api/v1/health").status_code == 200
         r = client.get("/api/v1/ready")
@@ -185,7 +185,7 @@ def test_model_startup_failure_modes_without_v1_fallback(tmp_path: Path) -> None
 def test_supported_document_formats_and_temp_cleanup() -> None:
     """Verify digital PDF, scanned PDF, PNG, JPG, and multi-page TIFF uploads + temp file cleanup."""
     before_temps = _docusafe_temp_files()
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
 
     invoice_text = (
         "INVOICE #INV-2026-4412\nVendor: Northwind Logistics LLC\n"
@@ -256,7 +256,7 @@ def test_text_classification_consistency_unknown_and_privacy_logging(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify raw text endpoint matches direct V2 predict_documents(), handles Unknown, and logs no PII."""
-    app = create_app()
+    app = create_app(Settings(allow_legacy_dev_sessions=True))
     v2_bundle = load_verified_predictor(MODELS_DIR / "v2")
     secret_str = "CONFIDENTIAL_TAX_ID_776655 john.private@hidden.example"
     raw_doc = (
@@ -310,6 +310,7 @@ def test_upload_validation_limits_errors_and_batch_isolation(monkeypatch: pytest
         max_batch_size_bytes=80_000,
         max_document_pages=2,
         max_image_pixels=200_000,
+        allow_legacy_dev_sessions=True,
     )
     app = create_app(tight_settings)
 
@@ -418,7 +419,7 @@ def test_upload_validation_limits_errors_and_batch_isolation(monkeypatch: pytest
 @pytest.mark.anyio
 async def test_concurrent_ocr_capacity_backpressure() -> None:
     """Verify bounded OCR concurrency returns HTTP 429 when semaphore slots are exhausted."""
-    cap_settings = Settings(max_concurrent_ocr=1, ocr_acquire_timeout_seconds=0.05)
+    cap_settings = Settings(max_concurrent_ocr=1, ocr_acquire_timeout_seconds=0.05, allow_legacy_dev_sessions=True)
     app = create_app(cap_settings)
     pdf_bytes = _make_digital_pdf_bytes("Invoice #100 Total Due $50.00 Net 30", pages=1)
 

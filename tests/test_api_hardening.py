@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -42,6 +43,21 @@ def _make_png_bytes(text: str = "INVOICE TOTAL $100 NET 30") -> bytes:
     return buf.getvalue()
 
 
+def _register_bearer_headers(client: TestClient | httpx.Client) -> dict[str, str]:
+    """Create an isolated test user via /api/v1/auth/register and return Bearer headers."""
+    resp = client.post(
+        "/api/v1/auth/register",
+        json={
+            "full_name": "Hardening Test User",
+            "email": f"hardening_{secrets.token_hex(6)}@example.edu",
+            "password": f"Hardening!{secrets.token_hex(4)}",
+        },
+    )
+    assert resp.status_code in (200, 201), resp.text
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_v3_manifest_api_parity_and_integrity_checks(tmp_path: Path) -> None:
     """Verify FastAPI loads verified V3 via manifest, rejects missing/tampered files with 503, and matches predict_v3."""
     iso_models = tmp_path / "models"
@@ -73,7 +89,13 @@ def test_v3_manifest_api_parity_and_integrity_checks(tmp_path: Path) -> None:
         assert info.json()["active_model_version"] == "v3"
         assert info.json()["fresh_independent_evaluation_available"] is True
 
-        resp = client.post("/api/v1/classify/text", json={"text": raw_doc})
+        # Unauthenticated protected route must be explicitly rejected with 401
+        r_unauth = client.post("/api/v1/classify/text", json={"text": raw_doc})
+        assert r_unauth.status_code == 401
+        assert r_unauth.json()["error_code"] == "AUTHENTICATION_REQUIRED"
+
+        auth_headers = _register_bearer_headers(client)
+        resp = client.post("/api/v1/classify/text", headers=auth_headers, json={"text": raw_doc})
         assert resp.status_code == 200
         rj = resp.json()
         direct = predict_v3(v3_bundle, clean_and_mask_text(raw_doc))
@@ -113,9 +135,15 @@ async def test_pre_parser_asgi_body_limits_and_multipart_bounds(monkeypatch: pyt
         entered_route = True
         raise AssertionError("Endpoint handler must not be called when ASGI limit triggers.")
 
-    with TestClient(app):
+    with TestClient(app) as tc:
+        auth_headers = _register_bearer_headers(tc)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            # Explicit unauthenticated rejection check
+            r_unauth = await ac.post("/api/v1/classify/text", json={"text": "INVOICE #1"})
+            assert r_unauth.status_code == 401
+            assert r_unauth.json()["error_code"] == "AUTHENTICATION_REQUIRED"
+
             # 1. Oversized Content-Length rejected immediately before reading body
             monkeypatch.setattr(
                 "backend.services.classification_service.classify_uploaded_document",
@@ -123,7 +151,7 @@ async def test_pre_parser_asgi_body_limits_and_multipart_bounds(monkeypatch: pyt
             )
             r_cl = await ac.post(
                 "/api/v1/classify",
-                headers={"Content-Length": "99999999", "Content-Type": "multipart/form-data; boundary=abc"},
+                headers={**auth_headers, "Content-Length": "99999999", "Content-Type": "multipart/form-data; boundary=abc"},
                 content=b"",
             )
             assert r_cl.status_code == 413
@@ -134,7 +162,7 @@ async def test_pre_parser_asgi_body_limits_and_multipart_bounds(monkeypatch: pyt
             # 2. Invalid Content-Length rejected 400
             r_bad_cl = await ac.post(
                 "/api/v1/classify",
-                headers={"Content-Length": "-5", "Content-Type": "multipart/form-data; boundary=abc"},
+                headers={**auth_headers, "Content-Length": "-5", "Content-Type": "multipart/form-data; boundary=abc"},
                 content=b"",
             )
             assert r_bad_cl.status_code == 400
@@ -152,7 +180,7 @@ async def test_pre_parser_asgi_body_limits_and_multipart_bounds(monkeypatch: pyt
 
             r_stream = await ac.post(
                 "/api/v1/classify",
-                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                headers={**auth_headers, "Content-Type": f"multipart/form-data; boundary={boundary}"},
                 content=_gen_oversized_single(),
             )
             assert r_stream.status_code == 413
@@ -168,7 +196,7 @@ async def test_pre_parser_asgi_body_limits_and_multipart_bounds(monkeypatch: pyt
 
             r_bstream = await ac.post(
                 "/api/v1/classify/batch",
-                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                headers={**auth_headers, "Content-Type": f"multipart/form-data; boundary={boundary}"},
                 content=_gen_oversized_batch(),
             )
             assert r_bstream.status_code == 413
@@ -179,7 +207,7 @@ async def test_pre_parser_asgi_body_limits_and_multipart_bounds(monkeypatch: pyt
             assert len(huge_json) > 1_024
             r_text_big = await ac.post(
                 "/api/v1/classify/text",
-                headers={"Content-Type": "application/json"},
+                headers={**auth_headers, "Content-Type": "application/json"},
                 content=huge_json,
             )
             assert r_text_big.status_code == 413
@@ -192,7 +220,7 @@ async def test_pre_parser_asgi_body_limits_and_multipart_bounds(monkeypatch: pyt
             ) + f"--{boundary}--\r\n"
             r_fields = await ac.post(
                 "/api/v1/classify",
-                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                headers={**auth_headers, "Content-Type": f"multipart/form-data; boundary={boundary}"},
                 content=body_fields.encode("utf-8"),
             )
             assert r_fields.status_code == 413
@@ -215,7 +243,7 @@ async def test_ocr_timeout_holds_semaphore_and_cleans_up_after_worker_exit(monke
 
     def _slow_uncooperative_ocr(*args: Any, **kwargs: Any) -> str:
         worker_started.set()
-        time.sleep(1.3)
+        time.sleep(1.8)
         worker_finished.set()
         return "Invoice Total $100"
 
@@ -227,11 +255,13 @@ async def test_ocr_timeout_holds_semaphore_and_cleans_up_after_worker_exit(monke
 
     before_temps = _temps()
 
-    with TestClient(app):
+    with TestClient(app) as tc:
+        auth_headers = _register_bearer_headers(tc)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
             r1 = await ac.post(
                 "/api/v1/classify",
+                headers=auth_headers,
                 files={"file": ("slow.png", png_bytes, "image/png")},
             )
             assert r1.status_code == 504
@@ -246,13 +276,14 @@ async def test_ocr_timeout_holds_semaphore_and_cleans_up_after_worker_exit(monke
                 assert len(app.state.active_workers) == 1
                 r2 = await ac.post(
                     "/api/v1/classify",
+                    headers=auth_headers,
                     files={"file": ("concurrent.png", png_bytes, "image/png")},
                 )
                 assert r2.status_code == 429
                 assert r2.json()["error_code"] == "PROCESSING_CAPACITY_EXCEEDED"
 
             # Wait for worker + background reaper task to finish cleanly
-            for _ in range(40):
+            for _ in range(50):
                 if worker_finished.is_set() and not app.state.active_workers:
                     break
                 await asyncio.sleep(0.05)
@@ -269,6 +300,7 @@ async def test_ocr_timeout_holds_semaphore_and_cleans_up_after_worker_exit(monke
             )
             r_ok = await ac.post(
                 "/api/v1/classify",
+                headers=auth_headers,
                 files={"file": ("recovered.png", png_bytes, "image/png")},
             )
             assert r_ok.status_code == 200
@@ -345,13 +377,14 @@ async def test_repeated_timeouts_client_cancellation_and_shutdown_drain(monkeypa
         return _fn
 
     app = create_app(settings)
-    with TestClient(app):
+    with TestClient(app) as tc:
+        auth_headers = _register_bearer_headers(tc)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
             # 1. Timeout #1
             s1, f1 = threading.Event(), threading.Event()
             monkeypatch.setattr("backend.services.document_service._run_tesseract", _make_slow_worker(0.9, s1, f1))
-            r1 = await ac.post("/api/v1/classify", files={"file": ("t1.png", png_bytes, "image/png")})
+            r1 = await ac.post("/api/v1/classify", headers=auth_headers, files={"file": ("t1.png", png_bytes, "image/png")})
             assert r1.status_code == 504
             for _ in range(30):
                 if f1.is_set() and not app.state.active_workers:
@@ -362,7 +395,7 @@ async def test_repeated_timeouts_client_cancellation_and_shutdown_drain(monkeypa
             s2, f2 = threading.Event(), threading.Event()
             monkeypatch.setattr("backend.services.document_service._run_tesseract", _make_slow_worker(0.9, s2, f2))
             req_task = asyncio.create_task(
-                ac.post("/api/v1/classify", files={"file": ("cancel.png", png_bytes, "image/png")})
+                ac.post("/api/v1/classify", headers=auth_headers, files={"file": ("cancel.png", png_bytes, "image/png")})
             )
             while not s2.is_set():
                 await asyncio.sleep(0.02)
@@ -372,7 +405,7 @@ async def test_repeated_timeouts_client_cancellation_and_shutdown_drain(monkeypa
             # Immediately after cancellation, semaphore remains locked while worker runs!
             if not f2.is_set():
                 assert app.state.ocr_semaphore.locked() is True
-                r_busy = await ac.post("/api/v1/classify", files={"file": ("busy.png", png_bytes, "image/png")})
+                r_busy = await ac.post("/api/v1/classify", headers=auth_headers, files={"file": ("busy.png", png_bytes, "image/png")})
                 assert r_busy.status_code == 429
             for _ in range(30):
                 if f2.is_set() and not app.state.active_workers:
@@ -382,7 +415,7 @@ async def test_repeated_timeouts_client_cancellation_and_shutdown_drain(monkeypa
             # 3. Timeout #3
             s3, f3 = threading.Event(), threading.Event()
             monkeypatch.setattr("backend.services.document_service._run_tesseract", _make_slow_worker(0.9, s3, f3))
-            r3 = await ac.post("/api/v1/classify", files={"file": ("t3.png", png_bytes, "image/png")})
+            r3 = await ac.post("/api/v1/classify", headers=auth_headers, files={"file": ("t3.png", png_bytes, "image/png")})
             assert r3.status_code == 504
             for _ in range(30):
                 if f3.is_set() and not app.state.active_workers:
@@ -399,7 +432,7 @@ async def test_repeated_timeouts_client_cancellation_and_shutdown_drain(monkeypa
                 "backend.services.document_service._run_tesseract",
                 lambda *args, **kwargs: "STORE RECEIPT\nSUBTOTAL 22.00\nTOTAL PAID 24.00 CASH\nTHANK YOU",
             )
-            r_valid = await ac.post("/api/v1/classify", files={"file": ("ok.png", png_bytes, "image/png")})
+            r_valid = await ac.post("/api/v1/classify", headers=auth_headers, files={"file": ("ok.png", png_bytes, "image/png")})
             assert r_valid.status_code == 200
             assert r_valid.json()["predicted_label"] == "Receipt"
 
@@ -408,7 +441,8 @@ async def test_repeated_timeouts_client_cancellation_and_shutdown_drain(monkeypa
     monkeypatch.setattr("backend.services.document_service._run_tesseract", _make_slow_worker(1.0, s_shut, f_shut))
     shut_app = create_app(Settings(max_processing_seconds=0.15, max_concurrent_ocr=1))
     with TestClient(shut_app) as sc:
-        r_shut = sc.post("/api/v1/classify", files={"file": ("drain.png", png_bytes, "image/png")})
+        shut_headers = _register_bearer_headers(sc)
+        r_shut = sc.post("/api/v1/classify", headers=shut_headers, files={"file": ("drain.png", png_bytes, "image/png")})
         assert r_shut.status_code == 504
         assert s_shut.is_set()
     # After exiting TestClient lifespan, reaper cleanup must be 100% drained!
@@ -471,9 +505,20 @@ async def test_asgi_inaccurate_content_length_and_multipart_file_part_limits() -
     app = create_app(settings)
     png_bytes = _make_png_bytes()
     with TestClient(app) as client:
+        # Unauthenticated request explicitly rejected with 401
+        r_unauth = client.post(
+            "/api/v1/classify/text",
+            json={"text": "OFFICIAL RECEIPT\nSUBTOTAL 10.00\nTAX 1.00\nTOTAL PAID 11.00 THANK YOU"},
+        )
+        assert r_unauth.status_code == 401
+        assert r_unauth.json()["error_code"] == "AUTHENTICATION_REQUIRED"
+
+        auth_headers = _register_bearer_headers(client)
+
         # 4 tiny files on /classify (max_files=2) -> 413 MULTIPART_LIMIT_EXCEEDED
         r_fcount = client.post(
             "/api/v1/classify",
+            headers=auth_headers,
             files=[("file", (f"f{i}.png", png_bytes[:200], "image/png")) for i in range(4)],
         )
         assert r_fcount.status_code == 413
@@ -482,6 +527,7 @@ async def test_asgi_inaccurate_content_length_and_multipart_file_part_limits() -
         # 300 KB non-file field on /classify/batch (< 1.5 MB byte limit, > 262,144 part size) -> 413
         r_bigfield = client.post(
             "/api/v1/classify/batch",
+            headers=auth_headers,
             data={"huge_meta": "Z" * 300_000},
             files={"files": ("ok.png", png_bytes[:200], "image/png")},
         )
@@ -491,6 +537,7 @@ async def test_asgi_inaccurate_content_length_and_multipart_file_part_limits() -
         # Valid JSON /classify/text still works cleanly afterwards
         r_ok = client.post(
             "/api/v1/classify/text",
+            headers=auth_headers,
             json={"text": "OFFICIAL RECEIPT\nSUBTOTAL 10.00\nTAX 1.00\nTOTAL PAID 11.00 THANK YOU"},
         )
         assert r_ok.status_code == 200
@@ -527,11 +574,22 @@ def test_live_uvicorn_chunked_oversized_upload_and_recovery() -> None:
             else:
                 raise RuntimeError("Test uvicorn failed to become ready.")
 
+            # Explicit unauthenticated rejection check on live server
+            unauth_live = client.post(
+                "/api/v1/classify/text",
+                json={"text": "OFFICIAL RECEIPT\nSUBTOTAL 10.00\nTAX 1.00\nTOTAL PAID 11.00 THANK YOU"},
+            )
+            assert unauth_live.status_code == 401
+            assert unauth_live.json()["error_code"] == "AUTHENTICATION_REQUIRED"
+
+            auth_headers = _register_bearer_headers(client)
+
             # 1. Real HTTP/1.1 Transfer-Encoding: chunked oversized multipart (> 6,024 bytes)
             boundary = "chunkboundary"
             header = (
                 f"POST /api/v1/classify HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{port}\r\n"
+                f"Authorization: {auth_headers['Authorization']}\r\n"
                 f"Content-Type: multipart/form-data; boundary={boundary}\r\n"
                 f"Transfer-Encoding: chunked\r\n"
                 f"Connection: close\r\n\r\n"
@@ -575,6 +633,7 @@ def test_live_uvicorn_chunked_oversized_upload_and_recovery() -> None:
             # 3. Subsequent valid /classify/text succeeds 200 OK
             ok = client.post(
                 "/api/v1/classify/text",
+                headers=auth_headers,
                 json={"text": "OFFICIAL RECEIPT\nSUBTOTAL 10.00\nTAX 1.00\nTOTAL PAID 11.00 THANK YOU"},
             )
             assert ok.status_code == 200

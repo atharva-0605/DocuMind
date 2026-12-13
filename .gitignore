@@ -56,6 +56,8 @@ Thumbs.db
 # Sensitive document content and raw media
 *.pdf
 *.png
+!docs/assets/screenshots/*.png
+!docs/assets/architecture/*.png
 *.jpg
 *.jpeg
 *.tif
@@ -66,3 +68,11 @@ Thumbs.db
 *.docx
 *.csv
 *.parquet
+
+# Archify intermediate build receipts & workspace
+.archify/
+*.delivery.json
+*.delivery-pending.json
+*.finalize.json
+*.finalize-summary.json
+*.browser-check.json

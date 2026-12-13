@@ -19,13 +19,15 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.config import Settings, get_settings
-from backend.routes import agents, analysis, classification, documents, health, model, pii, rag
+from backend.routes import agents, analysis, auth, classification, documents, health, model, pii, rag
 from backend.schemas import ErrorResponse
 from backend.services.agent_service import AgentAPIService
+from backend.services.auth_service import AuthService
 from backend.services.genai_service import GenAIWorkflowService
 from backend.services.model_service import ModelService
 from backend.services.pii_service import PIIService
 from backend.services.rag_service import RAGAPIService
+from backend.services.redaction_service import DocumentRedactionService
 from backend.utils.exceptions import APIError
 
 _logger = logging.getLogger("docusafe.api")
@@ -48,6 +50,8 @@ class RequestContextAndBodyLimitMiddleware:
         self.settings = settings
         prefix = settings.api_prefix.rstrip("/")
         self._no_store_prefixes = (
+            f"{prefix}/auth",
+            f"{prefix}/classify",
             f"{prefix}/pii",
             f"{prefix}/documents/process",
             f"{prefix}/genai",
@@ -56,10 +60,16 @@ class RequestContextAndBodyLimitMiddleware:
             f"{prefix}/agents",
         )
         self._analysis_prefix = f"{prefix}/analysis/"
+        self._redaction_prefix = f"{prefix}/pii/redaction/"
         self._rag_qa_prefix = f"{prefix}/rag/qa/"
         self._agent_workflows_path = f"{prefix}/agents/workflows"
         self._agent_workflows_prefix = f"{prefix}/agents/workflows/"
         self._route_limits: dict[str, int] = {
+            f"{prefix}/auth/register": settings.max_text_request_bytes,
+            f"{prefix}/auth/login": settings.max_text_request_bytes,
+            f"{prefix}/auth/logout": settings.max_text_request_bytes,
+            f"{prefix}/auth/me": settings.max_text_request_bytes,
+            f"{prefix}/auth/change-password": settings.max_text_request_bytes,
             f"{prefix}/classify": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/classify/batch": (
                 settings.max_batch_size_bytes + settings.max_batch_multipart_overhead_bytes
@@ -67,6 +77,7 @@ class RequestContextAndBodyLimitMiddleware:
             f"{prefix}/classify/text": settings.max_text_request_bytes,
             f"{prefix}/pii/detect": settings.max_text_request_bytes,
             f"{prefix}/pii/mask": settings.max_text_request_bytes,
+            f"{prefix}/pii/redaction/prepare": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/documents/process": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/analysis/start": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
             f"{prefix}/rag/documents": settings.max_file_size_bytes + settings.max_multipart_overhead_bytes,
@@ -79,7 +90,7 @@ class RequestContextAndBodyLimitMiddleware:
     def _resolve_body_limit(
         self, method: str, path: str, headers: Sequence[tuple[bytes, bytes]] | list[tuple[bytes, bytes]]
     ) -> int | None:
-        if method != "POST":
+        if method not in ("POST", "PATCH"):
             return None
         if path in self._route_limits:
             return self._route_limits[path]
@@ -94,6 +105,10 @@ class RequestContextAndBodyLimitMiddleware:
             return self.settings.max_text_request_bytes
         if path.startswith(self._analysis_prefix) and (
             path.endswith("/authorize") or path.endswith("/confirm-classification")
+        ):
+            return self.settings.max_text_request_bytes
+        if path.startswith(self._redaction_prefix) and (
+            path.endswith("/regions") or path.endswith("/generate")
         ):
             return self.settings.max_text_request_bytes
         if path.startswith(self._rag_qa_prefix) and path.endswith("/authorize"):
@@ -206,7 +221,7 @@ class RequestContextAndBodyLimitMiddleware:
 
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
-    """Create and configure the DocuSafe AI local FastAPI application."""
+    """Create and configure the DocuMind local FastAPI application."""
     settings = settings_override or get_settings()
 
     @asynccontextmanager
@@ -229,10 +244,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         pii_svc.load_pii_model()
         application.state.pii_service = pii_svc
 
+        auth_svc = AuthService(settings)
+        auth_svc.ensure_schema_ready(raise_on_failure=False)
+        application.state.auth_service = auth_svc
+
+        redaction_svc = DocumentRedactionService(
+            settings,
+            pii_service=pii_svc,
+            auth_service=auth_svc,
+        )
+        application.state.redaction_service = redaction_svc
+
         genai_wf_svc = GenAIWorkflowService(
             settings,
             model_service=svc,
             pii_service=pii_svc,
+            auth_service=auth_svc,
         )
         application.state.genai_workflow_service = genai_wf_svc
 
@@ -240,6 +267,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             settings,
             model_service=svc,
             pii_service=pii_svc,
+            auth_service=auth_svc,
         )
         rag_api_svc.warm_startup_if_enabled()
         application.state.rag_api_service = rag_api_svc
@@ -249,9 +277,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             model_service=svc,
             pii_service=pii_svc,
             rag_api_service=rag_api_svc,
+            auth_service=auth_svc,
         )
         agent_api_svc.initialize_startup()
         application.state.agent_api_service = agent_api_svc
+
+        auth_svc.register_session_invalidation_callback(genai_wf_svc.invalidate_auth_session)
+        auth_svc.register_session_invalidation_callback(rag_api_svc.invalidate_auth_session)
+        auth_svc.register_session_invalidation_callback(agent_api_svc.invalidate_auth_session)
+        auth_svc.register_session_invalidation_callback(redaction_svc.invalidate_auth_session)
 
         startup_ms = (time.perf_counter() - t0) * 1000.0
         application.state.startup_time_ms = round(startup_ms, 2)
@@ -278,12 +312,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             agent_api_svc.shutdown_cleanup()
             rag_api_svc.shutdown_cleanup()
             genai_wf_svc.shutdown_cleanup()
+            redaction_svc.shutdown_cleanup()
 
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
         description=(
-            "Local DocuSafe AI API combining Stage 1 classical ML document classification (PDF, PNG, JPG, JPEG, TIFF "
+            "Local DocuMind API combining Stage 1 classical ML document classification (PDF, PNG, JPG, JPEG, TIFF "
             "across Invoice, Receipt, Resume, Letter, Form with Unknown rejection), Stage 2 DistilBERT + hybrid PII "
             "detection and text-level masking, Stage 3 resumable GenAI analysis with mandatory two-checkpoint privacy "
             "authorization, and Stage 4 privacy-gated RAG indexing, semantic search, and cited Gemini Q&A "
@@ -305,7 +340,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=safe_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -345,6 +380,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
 
     application.include_router(health.router, prefix=settings.api_prefix)
+    application.include_router(auth.router, prefix=settings.api_prefix)
     application.include_router(model.router, prefix=settings.api_prefix)
     application.include_router(classification.router, prefix=settings.api_prefix)
     application.include_router(pii.router, prefix=settings.api_prefix)

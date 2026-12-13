@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 220" fill="none">
+  <defs>
+    <radialGradient id="meshA" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(140 60) rotate(28) scale(260 150)">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="meshB" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(650 150) rotate(-18) scale(280 150)">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="meshC" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(420 110) scale(210 110)">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="800" height="220" fill="url(#meshA)" />
+  <rect width="800" height="220" fill="url(#meshB)" />
+  <rect width="800" height="220" fill="url(#meshC)" />
+  <g opacity="0.25" stroke="#6366F1" stroke-width="1">
+    <path d="M0 175 C 180 120, 320 205, 520 140 C 650 100, 740 135, 800 110" />
+    <path d="M0 195 C 210 150, 380 215, 570 155 C 680 120, 755 155, 800 135" stroke="#0EA5E9" />
+  </g>
+</svg>

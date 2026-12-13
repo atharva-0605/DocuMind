@@ -387,6 +387,10 @@ def _tool_classify_document(
         rejection_reasons=rej_reasons,
         manual_review_recommended=manual_rev or bool(manual_override),
         manual_category_override=manual_override,
+        structural_conflict_detected=bool(pred.get("structural_conflict_detected", False)),
+        conflicting_evidence=[str(r) for r in pred.get("conflicting_evidence", [])],
+        structural_advisory_note=pred.get("structural_advisory_note"),
+        structural_assessment=pred.get("structural_assessment"),
     )
     if not accepted and not manual_override:
         w = "Stage 1 rejected classification as uncertain/Unknown; manual category review or authorized Stage 3 semantic fallback required."
@@ -589,6 +593,7 @@ def _tool_prepare_document_analysis(
         reference_id=wf_resp.request_id,
         permitted_operation="semantic_fallback_or_extraction",
         payload_sha256=prep_ext.payload_sha256,
+        sanitized_preview=prep_ext.sanitized_text,
         privacy_warnings=list(prep_ext.privacy_warnings),
         blocking_concerns=list(prep_ext.blocking_privacy_concerns),
         reason="Explicit human Checkpoint A approval required before transmitting sanitized text to Gemini.",

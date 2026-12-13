@@ -17,6 +17,7 @@ from scipy.sparse import csr_matrix
 from sklearn.preprocessing import normalize
 
 from ml.config import DOCUMENT_CLASSES, UNKNOWN_CLASS
+from ml.structural import analyze_document_structure, evaluate_structural_conflict
 
 CONFIG_VERSION = "1.5.0"
 CONFIG_VERSION_V2 = "1.5.1"
@@ -557,6 +558,7 @@ def predict_documents(
     texts: list[str],
     *,
     logger: Any = None,
+    structural_checks_enabled: bool = True,
 ) -> list[dict[str, Any]]:
     """Deployment-ready inference interface returning structured labels, caveats, and review guidance.
 
@@ -572,22 +574,52 @@ def predict_documents(
     sim_enabled = cfg.similarity_mode != "none"
 
     structured: list[dict[str, Any]] = []
-    for out in raw_outputs:
-        manual_review = bool(
-            out["rejected"] or out["max_probability"] < cfg.review_confidence_threshold
-        )
-        review_reason = (
-            "Rejected as Unknown; manual verification required."
-            if out["rejected"]
-            else (
-                f"Accepted below advisory review confidence ({cfg.review_confidence_threshold:.2f}); manual spot-check recommended."
-                if manual_review
-                else "High estimated confidence."
+    for text, out in zip(texts, raw_outputs):
+        final_label = out["final_label"]
+        rejected = bool(out["rejected"])
+        rejection_reasons = list(out["rejection_reasons"])
+
+        structural_assessment = analyze_document_structure(text) if structural_checks_enabled else None
+        conflict_info = (
+            evaluate_structural_conflict(
+                candidate_class=out["predicted_known_class"],
+                accepted=not rejected,
+                assessment=structural_assessment,
             )
+            if structural_assessment is not None
+            else {
+                "conflict_detected": False,
+                "reject_to_unknown": False,
+                "recommend_manual_review": False,
+                "conflict_reasons": [],
+                "advisory_note": None,
+            }
         )
+
+        if conflict_info["reject_to_unknown"] and not rejected:
+            final_label = UNKNOWN_CLASS
+            rejected = True
+            rejection_reasons.extend(conflict_info["conflict_reasons"])
+
+        manual_review = bool(
+            rejected
+            or out["max_probability"] < cfg.review_confidence_threshold
+            or conflict_info["recommend_manual_review"]
+        )
+        if conflict_info["advisory_note"]:
+            review_reason = conflict_info["advisory_note"]
+        elif rejected:
+            review_reason = "Rejected as Unknown; manual verification required."
+        elif manual_review:
+            review_reason = (
+                f"Accepted below advisory review confidence ({cfg.review_confidence_threshold:.2f}); manual spot-check recommended."
+            )
+        else:
+            review_reason = "High estimated confidence."
+
         structured.append(
             {
-                "final_label": out["final_label"],
+                "final_label": final_label,
                 "candidate_known_class": out["predicted_known_class"],
                 "estimated_confidence": out["max_probability"],
                 "confidence_is_calibrated": is_calibrated,
@@ -604,11 +636,15 @@ def predict_documents(
                     else None
                 ),
                 "vocabulary_coverage": out["vocabulary_coverage"],
-                "accepted": not out["rejected"],
-                "rejected": out["rejected"],
-                "rejection_reasons": out["rejection_reasons"],
+                "accepted": not rejected,
+                "rejected": rejected,
+                "rejection_reasons": rejection_reasons,
                 "manual_review_recommended": manual_review,
                 "review_recommendation_reason": review_reason,
+                "structural_assessment": structural_assessment.to_dict() if structural_assessment is not None else None,
+                "structural_conflict_detected": bool(conflict_info["conflict_detected"]),
+                "conflicting_evidence": list(conflict_info["conflict_reasons"]),
+                "structural_advisory_note": conflict_info["advisory_note"],
                 "model_version": cfg.model_version,
                 "probabilities": out["probabilities"],
             }

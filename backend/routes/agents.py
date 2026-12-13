@@ -19,8 +19,10 @@ from backend.dependencies import (
     get_agent_semaphore,
     get_app_settings,
     get_ocr_semaphore,
+    get_optional_auth_session,
     get_request_id,
 )
+from backend.services.auth_service import AuthenticatedSession
 from backend.routes.classification import _parse_bounded_multipart
 from backend.schemas import (
     AgentReadyResponse,
@@ -168,6 +170,7 @@ async def start_agent_workflow(
     x_agent_session_token: str | None = Header(default=None, alias="X-Agent-Session-Token"),
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     agent_service: AgentAPIService = Depends(get_agent_api_service),
@@ -221,6 +224,7 @@ async def start_agent_workflow(
             api_request_id=request_id,
             ocr_semaphore=ocr_semaphore,
             agent_semaphore=agent_semaphore,
+            auth_session=auth_session,
             active_workers=active_workers,
         )
 
@@ -248,6 +252,7 @@ async def start_agent_workflow(
             rag_session_token=x_rag_session_token,
             api_request_id=request_id,
             agent_semaphore=agent_semaphore,
+            auth_session=auth_session,
             active_workers=active_workers,
         )
 
@@ -276,6 +281,7 @@ def get_agent_workflow_status(
     x_agent_session_token: str | None = Header(default=None, alias="X-Agent-Session-Token"),
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     agent_service: AgentAPIService = Depends(get_agent_api_service),
 ) -> AgentWorkflowResponse:
@@ -287,6 +293,7 @@ def get_agent_workflow_status(
         rag_session_id=x_rag_session_id,
         rag_session_token=x_rag_session_token,
         api_request_id=request_id,
+        auth_session=auth_session,
     )
 
 
@@ -303,6 +310,7 @@ def review_agent_workflow_checkpoint(
     x_agent_session_token: str | None = Header(default=None, alias="X-Agent-Session-Token"),
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     agent_service: AgentAPIService = Depends(get_agent_api_service),
 ) -> AgentWorkflowReviewResponse:
@@ -314,6 +322,7 @@ def review_agent_workflow_checkpoint(
         rag_session_id=x_rag_session_id,
         rag_session_token=x_rag_session_token,
         api_request_id=request_id,
+        auth_session=auth_session,
     )
 
 
@@ -332,6 +341,7 @@ async def resume_agent_workflow(
     x_agent_session_token: str | None = Header(default=None, alias="X-Agent-Session-Token"),
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     agent_service: AgentAPIService = Depends(get_agent_api_service),
     agent_semaphore: asyncio.Semaphore = Depends(get_agent_semaphore),
@@ -347,6 +357,7 @@ async def resume_agent_workflow(
         rag_session_token=x_rag_session_token,
         api_request_id=request_id,
         agent_semaphore=agent_semaphore,
+        auth_session=auth_session,
         active_workers=active_workers,
     )
 
@@ -364,6 +375,7 @@ def cancel_agent_workflow(
     x_agent_session_token: str | None = Header(default=None, alias="X-Agent-Session-Token"),
     x_rag_session_id: str | None = Header(default=None, alias="X-RAG-Session-ID"),
     x_rag_session_token: str | None = Header(default=None, alias="X-RAG-Session-Token"),
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
     request_id: str = Depends(get_request_id),
     agent_service: AgentAPIService = Depends(get_agent_api_service),
 ) -> AgentWorkflowCancelResponse:
@@ -375,4 +387,5 @@ def cancel_agent_workflow(
         rag_session_id=x_rag_session_id,
         rag_session_token=x_rag_session_token,
         api_request_id=request_id,
+        auth_session=auth_session,
     )

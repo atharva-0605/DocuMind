@@ -15,10 +15,13 @@ from backend.config import Settings
 from backend.dependencies import (
     get_active_workers,
     get_app_settings,
+    get_auth_service,
     get_model_service,
     get_ocr_semaphore,
+    get_optional_auth_session,
     get_request_id,
 )
+from backend.services.auth_service import AuthenticatedSession, AuthService
 from backend.schemas import (
     BatchClassificationResponse,
     ClassificationResponse,
@@ -37,6 +40,8 @@ router = APIRouter(prefix="/classify", tags=["Document Classification"])
 
 _CLASSIFY_ERROR_RESPONSES = {
     status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+    status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+    status.HTTP_403_FORBIDDEN: {"model": ErrorResponse},
     status.HTTP_413_CONTENT_TOO_LARGE: {"model": ErrorResponse},
     status.HTTP_415_UNSUPPORTED_MEDIA_TYPE: {"model": ErrorResponse},
     status.HTTP_422_UNPROCESSABLE_CONTENT: {"model": ErrorResponse},
@@ -102,6 +107,8 @@ async def _parse_bounded_multipart(
 )
 async def classify_single(
     request: Request,
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
+    auth_service: AuthService = Depends(get_auth_service),
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     model_service: ModelService = Depends(get_model_service),
@@ -136,7 +143,7 @@ async def classify_single(
             "Single-document endpoint accepts at most one uploaded file.",
         )
 
-    return await classify_uploaded_document(
+    res = await classify_uploaded_document(
         upload=target,
         request_id=request_id,
         model_service=model_service,
@@ -144,6 +151,15 @@ async def classify_single(
         ocr_semaphore=ocr_semaphore,
         active_workers=active_workers,
     )
+    if auth_session is not None:
+        auth_service.record_document_history(
+            owner_id=auth_session.user_id,
+            document_name=res.filename or "uploaded_document",
+            operation_type="classification",
+            document_category=res.predicted_label,
+            processing_status=("accepted" if res.accepted else "unknown_rejected"),
+        )
+    return res
 
 
 @router.post(
@@ -177,6 +193,8 @@ async def classify_single(
 )
 async def classify_batch(
     request: Request,
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
+    auth_service: AuthService = Depends(get_auth_service),
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     model_service: ModelService = Depends(get_model_service),
@@ -205,7 +223,7 @@ async def classify_batch(
             [{"loc": ("body", "files"), "msg": "Field required", "type": "missing"}]
         )
 
-    return await classify_uploaded_batch(
+    res = await classify_uploaded_batch(
         uploads=uploads,
         request_id=request_id,
         model_service=model_service,
@@ -213,6 +231,17 @@ async def classify_batch(
         ocr_semaphore=ocr_semaphore,
         active_workers=active_workers,
     )
+    if auth_session is not None:
+        for item in res.results:
+            if item.status == "success":
+                auth_service.record_document_history(
+                    owner_id=auth_session.user_id,
+                    document_name=item.filename or f"batch_item_{item.index}",
+                    operation_type="classification",
+                    document_category=item.predicted_label or "Unknown",
+                    processing_status=("accepted" if item.accepted else "unknown_rejected"),
+                )
+    return res
 
 
 @router.post(
@@ -227,13 +256,24 @@ async def classify_batch(
 )
 def classify_text(
     payload: TextClassifyRequest,
+    auth_session: AuthenticatedSession | None = Depends(get_optional_auth_session),
+    auth_service: AuthService = Depends(get_auth_service),
     request_id: str = Depends(get_request_id),
     settings: Settings = Depends(get_app_settings),
     model_service: ModelService = Depends(get_model_service),
 ) -> ClassificationResponse:
-    return classify_raw_text(
+    res = classify_raw_text(
         raw_text=payload.text,
         request_id=request_id,
         model_service=model_service,
         settings=settings,
     )
+    if auth_session is not None:
+        auth_service.record_document_history(
+            owner_id=auth_session.user_id,
+            document_name="raw_text_classification",
+            operation_type="classification",
+            document_category=res.predicted_label,
+            processing_status=("accepted" if res.accepted else "unknown_rejected"),
+        )
+    return res

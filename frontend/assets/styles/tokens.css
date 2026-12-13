@@ -1,0 +1,84 @@
+/* DocuMind — Centralized Design Tokens (Pastel Light SaaS Design System) */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap');
+
+:root {
+  /* Core Pastel Light Palette */
+  --ds-bg-main: #EEF2FF;
+  --ds-bg-secondary: #F1F5F9;
+  --ds-bg-sidebar: #F5F3FF;
+  --ds-bg-card: #FFFFFF;
+  --ds-bg-glass: rgba(255, 255, 255, 0.86);
+  --ds-bg-subtle: #E8ECF8;
+
+  --ds-primary: #6366F1;
+  --ds-primary-hover: #4F46E5;
+  --ds-primary-soft: rgba(99, 102, 241, 0.12);
+
+  --ds-secondary: #8B5CF6;
+  --ds-secondary-soft: rgba(139, 92, 246, 0.12);
+
+  --ds-accent: #0EA5E9;
+  --ds-accent-soft: rgba(14, 165, 233, 0.12);
+
+  --ds-text-primary: #0F172A;
+  --ds-text-secondary: #475569;
+  --ds-text-muted: #64748B;
+
+  --ds-border: #D8DDF0;
+  --ds-border-strong: #BFC7E6;
+
+  --ds-success: #10B981;
+  --ds-success-soft: rgba(16, 185, 129, 0.14);
+  --ds-warning: #F59E0B;
+  --ds-warning-soft: rgba(245, 158, 11, 0.14);
+  --ds-error: #EF4444;
+  --ds-error-soft: rgba(239, 68, 68, 0.13);
+
+  /* Functional Area Soft Gradients (default = indigo/lavender) */
+  --ds-area-grad: linear-gradient(145deg, #FFFFFF 0%, #F5F3FF 52%, #EEF2FF 100%);
+  --ds-area-border: #D8DDF0;
+  --ds-area-accent: #6366F1;
+
+  --ds-grad-classification: linear-gradient(145deg, #FAF8FF 0%, #F3EFFF 50%, #E9EEFF 100%);
+  --ds-border-classification: #C9D2F8;
+
+  --ds-grad-privacy: linear-gradient(145deg, #F4FBF8 0%, #ECFDF5 52%, #E6FFFA 100%);
+  --ds-border-privacy: #AEEAD8;
+
+  --ds-grad-analysis: linear-gradient(145deg, #F5FAFF 0%, #EFF6FF 52%, #E8EEFF 100%);
+  --ds-border-analysis: #BDD7FC;
+
+  --ds-grad-library: linear-gradient(145deg, #F4FAFF 0%, #ECF7FF 52%, #E6FBFF 100%);
+  --ds-border-library: #B4E2F9;
+
+  --ds-grad-chatbot: linear-gradient(145deg, #FBF8FF 0%, #F5EEFF 52%, #FDF2F8 100%);
+  --ds-border-chatbot: #E5CEF9;
+
+  --ds-grad-agent: linear-gradient(145deg, #F8F6FF 0%, #F3EFFF 52%, #EAF2FF 100%);
+  --ds-border-agent: #CEC7F8;
+
+  --ds-grad-settings: linear-gradient(145deg, #F8FAFC 0%, #F1F5F9 52%, #F3F0FF 100%);
+  --ds-border-settings: #D4DBF0;
+
+  /* Signature Gradients */
+  --ds-grad-brand: linear-gradient(135deg, #6366F1 0%, #8B5CF6 52%, #0EA5E9 100%);
+  --ds-grad-hero: linear-gradient(125deg, #E2E7FF 0%, #EDE9FE 48%, #DFF4FF 100%);
+  --ds-grad-surface: linear-gradient(160deg, rgba(255, 255, 255, 0.96) 0%, rgba(245, 243, 255, 0.90) 100%);
+
+  /* Elevation & Radii */
+  --ds-shadow-xs: 0 1px 3px rgba(15, 23, 42, 0.05);
+  --ds-shadow-sm: 0 4px 12px -2px rgba(79, 70, 229, 0.08), 0 1px 4px rgba(15, 23, 42, 0.05);
+  --ds-shadow-md: 0 14px 30px -8px rgba(79, 70, 229, 0.14), 0 5px 14px -3px rgba(15, 23, 42, 0.06);
+  --ds-shadow-lg: 0 22px 44px -12px rgba(79, 70, 229, 0.20), 0 8px 18px -4px rgba(15, 23, 42, 0.08);
+
+  --ds-radius-sm: 8px;
+  --ds-radius-md: 12px;
+  --ds-radius-lg: 16px;
+  --ds-radius-xl: 20px;
+
+  /* Typography */
+  --ds-font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --ds-font-sans: 'Inter', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --ds-font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, monospace;
+  --ds-transition: 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}

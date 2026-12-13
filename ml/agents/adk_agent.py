@@ -68,6 +68,10 @@ class ADKExecutionResult(BaseModel):
         "completed",
         "disabled",
         "unavailable",
+        "rate_limited",
+        "quota_exhausted",
+        "configuration_error",
+        "connection_error",
         "timeout",
         "invalid_output",
         "unauthorized",
@@ -76,6 +80,48 @@ class ADKExecutionResult(BaseModel):
     model_name: str | None = None
     elapsed_ms: float = Field(ge=0.0)
     fallback_reason: str | None = None
+
+
+def _classify_adk_exception(
+    exc: BaseException,
+) -> tuple[
+    Literal["timeout", "rate_limited", "quota_exhausted", "configuration_error", "connection_error", "unavailable"],
+    str,
+]:
+    """Classify Google ADK/GenAI provider failures without exposing secrets or raw stack payloads."""
+    from ml.genai.client import classify_genai_exception
+
+    cat, _, _, _, _ = classify_genai_exception(exc)
+    cls_name = type(exc).__name__
+    if cat == "timeout":
+        return (
+            "timeout",
+            f"AI request timed out cleanly ({cls_name}); switch to Explicit Operation Selection to continue.",
+        )
+    if cat == "quota_exhausted":
+        return (
+            "quota_exhausted",
+            f"API quota exhausted ({cls_name}); use Explicit Operation Selection or local Stage 1–4 tools immediately.",
+        )
+    if cat == "rate_limited":
+        return (
+            "rate_limited",
+            f"API rate limit reached ({cls_name}); switch to Explicit Operation Selection or retry shortly.",
+        )
+    if cat == "configuration_error" or isinstance(exc, ImportError):
+        return (
+            "configuration_error",
+            f"AI service configuration unavailable ({cls_name}); verify credentials/model or use Explicit Operation Selection.",
+        )
+    if cat == "connection_error":
+        return (
+            "connection_error",
+            f"AI service temporarily unavailable due to a network error ({cls_name}); switch to Explicit Operation Selection cleanly.",
+        )
+    return (
+        "unavailable",
+        f"AI service temporarily unavailable ({cls_name}); switch to Explicit Operation Selection or retry later.",
+    )
 
 
 def _escape_untrusted_request(text: str) -> str:
@@ -277,11 +323,12 @@ class DocuSafeADKIntentAgent:
                     fallback_reason=f"Invalid ADK recommendation schema ({type(exc).__name__}).",
                 )
             except Exception as exc:
+                err_status, err_reason = _classify_adk_exception(exc)
                 return ADKExecutionResult(
-                    status="unavailable",
+                    status=err_status,
                     model_name=ge_cfg.gemini_model,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    fallback_reason=f"ADK execution unavailable ({type(exc).__name__}).",
+                    fallback_reason=err_reason,
                 )
 
         if not ge_cfg.genai_enabled:
@@ -313,7 +360,8 @@ class DocuSafeADKIntentAgent:
                 client_kwargs={
                     "api_key": api_key,
                     "http_options": types.HttpOptions(
-                        timeout=int(float(ag_cfg.adk_timeout_seconds) * 1000)
+                        timeout=int(float(ag_cfg.adk_timeout_seconds) * 1000),
+                        retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 },
             )
@@ -381,15 +429,19 @@ class DocuSafeADKIntentAgent:
                 status="timeout",
                 model_name=ge_cfg.gemini_model,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                fallback_reason="Google ADK agent call timed out cleanly; worker slot remains held until completion.",
+                fallback_reason=(
+                    "Google ADK agent call timed out cleanly; worker capacity remains bounded. "
+                    "Switch to Explicit Operation Selection to run workflows directly."
+                ),
             )
         except Exception as exc:
-            _logger.warning("Google ADK invocation failed cleanly (%s)", type(exc).__name__)
+            err_status, err_reason = _classify_adk_exception(exc)
+            _logger.warning("Google ADK invocation failed cleanly (%s -> %s)", type(exc).__name__, err_status)
             return ADKExecutionResult(
-                status="unavailable",
+                status=err_status,
                 model_name=ge_cfg.gemini_model,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                fallback_reason=f"Google ADK invocation unavailable ({type(exc).__name__}).",
+                fallback_reason=err_reason,
             )
 
         if not raw_json_text:

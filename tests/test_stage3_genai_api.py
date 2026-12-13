@@ -74,7 +74,7 @@ def _attach_fake_client(app: Any, fake_llm: Any, *, enabled: bool = True) -> Non
 
 def test_genai_readiness_swagger_and_no_store_headers() -> None:
     """Verify /genai/ready reports accurate disabled/enabled state, Swagger docs work, and no-store is applied."""
-    app = create_app(Settings(_env_file=None))
+    app = create_app(Settings(_env_file=None, allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         r_ready = client.get("/api/v1/genai/ready")
         assert r_ready.status_code == 200
@@ -133,7 +133,7 @@ def test_api_accepted_invoice_additional_redaction_and_bypass() -> None:
         raise AssertionError(f"Unexpected schema {schema}")
 
     fake_llm = _FakeStructuredChatModel(_handler)
-    app = create_app(Settings(_env_file=None))
+    app = create_app(Settings(_env_file=None, allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         _attach_fake_client(app, fake_llm)
         pdf_bytes = _pdf_bytes_from_lines([
@@ -282,7 +282,7 @@ def test_api_unknown_fee_receipt_semantic_fallback_and_confirm() -> None:
         raise AssertionError(f"Unexpected schema {schema}")
 
     fake_llm = _FakeStructuredChatModel(_handler)
-    app = create_app(Settings(_env_file=None))
+    app = create_app(Settings(_env_file=None, allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         _attach_fake_client(app, fake_llm)
         pdf_bytes = _pdf_bytes_from_lines([
@@ -356,7 +356,7 @@ def test_api_security_tamper_summary_denial_and_disabled_gemini() -> None:
         raise AssertionError("Gemini summary MUST NOT be invoked when Checkpoint B is rejected.")
 
     fake_llm = _FakeStructuredChatModel(_handler)
-    app = create_app(Settings(_env_file=None))
+    app = create_app(Settings(_env_file=None, allow_legacy_dev_sessions=True))
     with TestClient(app) as client:
         _attach_fake_client(app, fake_llm)
         pdf_bytes = _pdf_bytes_from_lines([
@@ -451,7 +451,7 @@ async def test_api_session_expiry_and_concurrent_duplicate_resume_rejection() ->
         raise AssertionError(f"Unexpected schema {schema}")
 
     fake_llm = _FakeStructuredChatModel(_slow_handler)
-    app = create_app(Settings(_env_file=None, analysis_session_ttl_seconds=2.0))
+    app = create_app(Settings(_env_file=None, analysis_session_ttl_seconds=2.0, allow_legacy_dev_sessions=True))
     async with app.router.lifespan_context(app):
         _attach_fake_client(app, fake_llm)
         transport = httpx.ASGITransport(app=app)
@@ -496,7 +496,7 @@ async def test_api_session_expiry_and_concurrent_duplicate_resume_rejection() ->
             assert fake_llm.calls == ["InvoiceExtraction"]
 
     # Separate short-TTL expiration check (0.15s -> 410 WORKFLOW_EXPIRED)
-    app_exp = create_app(Settings(_env_file=None, analysis_session_ttl_seconds=0.15))
+    app_exp = create_app(Settings(_env_file=None, analysis_session_ttl_seconds=0.15, allow_legacy_dev_sessions=True))
     with TestClient(app_exp) as exp_client:
         pdf_bytes = _pdf_bytes_from_lines(["COMMERCIAL INVOICE", "Total Amount: $50.00"])
         s_exp = exp_client.post("/api/v1/analysis/start", files={"file": ("exp.pdf", pdf_bytes, "application/pdf")}).json()
