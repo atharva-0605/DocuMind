@@ -36,6 +36,7 @@ DEFAULT_RETRIEVAL_MIN_SCORE = 0.30
 DEFAULT_RETRIEVAL_MAX_CONTEXT_CHARS = 6000
 DEFAULT_QA_AUTH_TTL_SECONDS = 900.0
 _SAFE_DB_SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_VALID_DB_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
 
 RAG_SUPPORTED_CATEGORIES: frozenset[str] = frozenset([*DOCUMENT_CLASSES, UNKNOWN_CLASS])
 
@@ -131,6 +132,10 @@ class RAGSettings(BaseSettings):
         default=True,
         validation_alias="RAG_EMBEDDING_LOCAL_FILES_ONLY",
     )
+    embedding_auto_provision: bool = Field(
+        default=False,
+        validation_alias="RAG_EMBEDDING_AUTO_PROVISION",
+    )
 
     # Phase 4.3 PostgreSQL + pgvector persistence settings (never log credentials!)
     database_url: SecretStr | None = Field(
@@ -144,8 +149,12 @@ class RAGSettings(BaseSettings):
     db_connect_timeout_seconds: int = Field(
         default=DEFAULT_DB_CONNECT_TIMEOUT,
         ge=1,
-        le=60,
+        le=120,
         validation_alias="RAG_DB_CONNECT_TIMEOUT",
+    )
+    db_sslmode: str | None = Field(
+        default=None,
+        validation_alias="RAG_DB_SSLMODE",
     )
     search_default_top_k: int = Field(
         default=DEFAULT_SEARCH_TOP_K,
@@ -192,6 +201,20 @@ class RAGSettings(BaseSettings):
             raise ValueError(f"Invalid PostgreSQL schema identifier {cand!r}.")
         return cand
 
+    @field_validator("db_sslmode", mode="before")
+    @classmethod
+    def _validate_db_sslmode(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        cand = str(v).strip().lower()
+        if not cand:
+            return None
+        if cand not in _VALID_DB_SSLMODES:
+            raise ValueError(
+                f"Unsupported RAG_DB_SSLMODE {cand!r}; expected one of {sorted(_VALID_DB_SSLMODES)}."
+            )
+        return cand
+
     @property
     def has_database_url(self) -> bool:
         return bool(self.database_url is not None and self.database_url.get_secret_value().strip())
@@ -234,8 +257,11 @@ class RAGSettings(BaseSettings):
             "embedding_cpu_threads": int(self.embedding_cpu_threads),
             "embedding_normalize": bool(self.embedding_normalize),
             "embedding_local_files_only": bool(self.embedding_local_files_only),
+            "embedding_auto_provision": bool(self.embedding_auto_provision),
             "database_configured": self.has_database_url,
             "db_schema": self.db_schema,
+            "db_connect_timeout_seconds": int(self.db_connect_timeout_seconds),
+            "db_sslmode": self.db_sslmode,
             "search_default_top_k": int(self.search_default_top_k),
             "retrieval_min_score": float(self.retrieval_min_score),
             "retrieval_max_context_chars": int(self.retrieval_max_context_chars),

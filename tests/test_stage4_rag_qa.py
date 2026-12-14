@@ -59,7 +59,7 @@ def _client_with_fake(
     fake_llm: Any,
     *,
     enabled: bool = True,
-    secret_key: str = "AIzaFakeRAGSecretKeyForTestingOnly12345",
+    secret_key: str = "AIzaMockRagTestKey012345",
 ) -> GeminiStructuredClient:
     return GeminiStructuredClient(
         GenAISettings(
@@ -538,7 +538,7 @@ def test_privacy_authorization_pii_masking_invalidation_and_log_safety(
     indexer, retriever, settings, _ = isolated_rag_env
     doc_ids = _seed_sample_documents(indexer)
 
-    secret_key = "AIzaVerySecretTestCredentialDoNotLog999"
+    secret_key = "AIzaMockLogSafetyKey0999"
     fake = _FakeStructuredChatModel(
         lambda pv, _s: GeminiRAGAnswerOutput(
             answer_status="answered",

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
+import os
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Mapping, Sequence, TypeVar
 
 from fastapi import UploadFile
@@ -38,8 +42,10 @@ from backend.utils.exceptions import (
     ProcessingTimeoutError,
     ServiceUnavailableError,
 )
+from ml.pii.config import PII_MODELS_DIR
 from ml.pii.error_analysis import assert_privacy_safe_payload
 from ml.pii.hybrid import DOCUMENT_AWARE_PII_CONFIG, HybridPIIConfig, predict_pii_hybrid, predict_pii_neural
+from ml.pii.import_model import EXPECTED_FULL_WEIGHTS_SHA256, sha256_file_stream
 from ml.pii.masking import (
     ALLOWED_SELECTIVE_CATEGORIES,
     INDIAN_SUBTYPES,
@@ -59,22 +65,71 @@ _T = TypeVar("_T")
 DEFAULT_PII_MODEL_VERSION = "distilbert-base-cased-pii-hybrid-v1"
 
 
+_REQUIRED_PII_FILES: tuple[str, ...] = (
+    "model.safetensors",
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.txt",
+    "label_mappings.json",
+)
+
+
 class PIIService:
-    """Manages one-time startup loading, integrity verification, and reuse of Stage 2 DistilBERT."""
+    """Manages startup verification, optional lazy loading, and reuse of Stage 2 DistilBERT."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._load_lock = threading.Lock()
         self.bundle: CachedPIIBundle | None = None
         self.masking_service: PIIMaskingService | None = None
         self.default_profile_masking_service: PIIMaskingService | None = None
         self.model_loaded: bool = False
+        self.artifacts_verified: bool = False
         self.integrity_verified: bool = False
         self.startup_error: str | None = None
         self.model_load_time_ms: float | None = None
         self.model_version: str = DEFAULT_PII_MODEL_VERSION
 
-    def load_pii_model(self) -> None:
-        """Load and verify the Stage 2 DistilBERT PII checkpoint once for process reuse."""
+    def _resolve_checkpoint_dir(self) -> Path:
+        if self.settings.pii_model_dir is not None:
+            return self.settings.pii_model_dir.resolve()
+        return (PII_MODELS_DIR / "full/best_model").resolve()
+
+    def verify_pii_artifacts_without_loading(self) -> None:
+        """Verify Stage 2 PII artifacts and SHA-256 checksum without allocating PyTorch weights."""
+        t0 = time.perf_counter()
+        with self._load_lock:
+            self.bundle = None
+            self.masking_service = None
+            self.default_profile_masking_service = None
+            self.model_loaded = False
+            self.artifacts_verified = False
+            self.integrity_verified = False
+            self.startup_error = None
+            try:
+                ckpt_dir = self._resolve_checkpoint_dir()
+                for fname in _REQUIRED_PII_FILES:
+                    if not (ckpt_dir / fname).is_file():
+                        raise FileNotFoundError(fname)
+                weights_sha = sha256_file_stream(ckpt_dir / "model.safetensors")
+                expected_sha = self.settings.pii_expected_weights_sha256
+                if expected_sha and weights_sha != expected_sha:
+                    raise ValueError(
+                        f"Imported weights SHA-256 mismatch: {weights_sha} != {expected_sha}"
+                    )
+                self.artifacts_verified = True
+                self.integrity_verified = True
+            except FileNotFoundError:
+                self.startup_error = "Required Stage 2 PII model artifacts could not be found."
+            except ValueError as exc:
+                self.startup_error = f"Stage 2 PII model integrity verification failed: {exc}"
+            except Exception:
+                self.startup_error = "Unexpected failure while verifying Stage 2 PII model artifacts."
+            finally:
+                self.model_load_time_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def _load_pii_model_eager_locked(self) -> None:
         t0 = time.perf_counter()
         self.bundle = None
         self.masking_service = None
@@ -82,6 +137,7 @@ class PIIService:
         self.model_loaded = False
         self.integrity_verified = False
         self.startup_error = None
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
         try:
             model_dir_str = str(self.settings.pii_model_dir) if self.settings.pii_model_dir else None
@@ -93,6 +149,7 @@ class PIIService:
             self.bundle = bundle
             self.masking_service = PIIMaskingService(bundle, hybrid_config=DOCUMENT_AWARE_PII_CONFIG)
             self.default_profile_masking_service = PIIMaskingService(bundle, hybrid_config=HybridPIIConfig())
+            self.artifacts_verified = True
             self.model_loaded = True
             self.integrity_verified = True
         except FileNotFoundError:
@@ -104,9 +161,40 @@ class PIIService:
         finally:
             self.model_load_time_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+    def load_pii_model(self) -> None:
+        """Verify Stage 2 DistilBERT at startup, deferring RAM allocation when lazy loading is enabled."""
+        if self.settings.lazy_model_loading:
+            self.verify_pii_artifacts_without_loading()
+            return
+        with self._load_lock:
+            self._load_pii_model_eager_locked()
+
+    def ensure_loaded(self) -> CachedPIIBundle | None:
+        """Thread-safely load Stage 2 DistilBERT on first use when lazy loading is enabled."""
+        if self.model_loaded and self.integrity_verified and self.bundle is not None and self.masking_service is not None:
+            return self.bundle
+        with self._load_lock:
+            if not (
+                self.model_loaded
+                and self.integrity_verified
+                and self.bundle is not None
+                and self.masking_service is not None
+            ):
+                self._load_pii_model_eager_locked()
+                if self.settings.gc_after_heavy_inference or self.settings.lazy_model_loading:
+                    gc.collect()
+            return self.bundle
+
     @property
     def is_ready(self) -> bool:
-        return self.model_loaded and self.integrity_verified and self.masking_service is not None
+        if self.model_loaded and self.integrity_verified and self.masking_service is not None:
+            return True
+        return (
+            bool(self.settings.lazy_model_loading)
+            and self.artifacts_verified
+            and self.integrity_verified
+            and self.startup_error is None
+        )
 
     def get_readiness_status(self) -> dict[str, Any]:
         return {
@@ -132,7 +220,19 @@ class PIIService:
 
 
 def _require_ready_pii_service(pii_service: PIIService) -> CachedPIIBundle:
-    if not pii_service.is_ready or pii_service.bundle is None or pii_service.masking_service is None:
+    if not pii_service.is_ready:
+        raise ServiceUnavailableError(
+            "PII_MODEL_NOT_READY",
+            pii_service.startup_error or "Stage 2 PII detection model is currently unavailable.",
+        )
+    if pii_service.bundle is None or pii_service.masking_service is None:
+        pii_service.ensure_loaded()
+    if (
+        not pii_service.model_loaded
+        or not pii_service.integrity_verified
+        or pii_service.bundle is None
+        or pii_service.masking_service is None
+    ):
         raise ServiceUnavailableError(
             "PII_MODEL_NOT_READY",
             pii_service.startup_error or "Stage 2 PII detection model is currently unavailable.",
@@ -215,6 +315,8 @@ async def run_pii_bounded(
     finally:
         if not sem_released:
             pii_semaphore.release()
+        if settings.gc_after_heavy_inference or settings.lazy_model_loading:
+            gc.collect()
 
 
 def _validate_text_and_options(

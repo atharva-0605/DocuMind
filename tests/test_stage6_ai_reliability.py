@@ -69,7 +69,7 @@ def _enabled_cfg(max_retries: int = 1, timeout_s: float = 10.0) -> GenAISettings
         gemini_model="gemini-3.5-flash-lite",
         genai_timeout_seconds=timeout_s,
         genai_max_retries=max_retries,
-        google_api_key="AIzaDummyMockSecretKeyForRedactionTest12345",
+        google_api_key="AIzaMockRedactKey0123456",
     )
 
 
@@ -142,13 +142,13 @@ def test_client_no_retry_for_quota_config_invalid_response_and_secret_redaction(
 
     # 2. Invalid credentials (401) leaking API key -> GenAIConfigurationError, zero retries, key redacted
     def _h_401(_a: int, _pv: Any, _sc: Any) -> Any:
-        raise RuntimeError("401 UNAUTHENTICATED: API key AIzaDummyMockSecretKeyForRedactionTest12345 is invalid")
+        raise RuntimeError("401 UNAUTHENTICATED: API key AIzaMockRedactKey0123456 is invalid")
 
     m401 = _FakeChatModel(_h_401)
     c401 = GeminiStructuredClient(_enabled_cfg(max_retries=2, timeout_s=5.0), chat_model_override=m401)
     with pytest.raises(GenAIConfigurationError) as e401:
         c401.invoke_structured(prompt=_DUMMY_PROMPT, prompt_inputs={"text": "x"}, output_schema=_DummySchema)
-    assert "AIzaDummyMockSecretKey" not in str(e401.value)
+    assert "AIzaMockRedactKey" not in str(e401.value)
     assert "[REDACTED_KEY]" in str(e401.value)
     assert m401.calls == 1 and sleeps == []
 

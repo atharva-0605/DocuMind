@@ -210,3 +210,24 @@ def resolve_api_prefix() -> str:
     if not raw.startswith("/"):
         raw = "/" + raw
     return raw.rstrip("/")
+
+
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def is_embedded_backend_enabled() -> bool:
+    """Return True when opt-in managed FastAPI background launch is enabled."""
+    raw = os.getenv("DOCUSAFE_EMBEDDED_BACKEND", "false").strip().lower()
+    return raw in _TRUTHY_VALUES
+
+
+def resolve_backend_startup_timeout_seconds() -> float:
+    """Return bounded timeout in seconds for embedded FastAPI startup readiness."""
+    raw = os.getenv("DOCUSAFE_BACKEND_STARTUP_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return 90.0
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return 90.0
+    return max(5.0, min(180.0, parsed))

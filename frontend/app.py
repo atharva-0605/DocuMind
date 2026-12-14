@@ -18,8 +18,14 @@ from frontend.components import (
     render_error_box,
     render_sidebar,
 )
-from frontend.config import APP_FULL_TITLE, ASSETS_DIR, PAGE_MAP
+from frontend.config import APP_FULL_TITLE, ASSETS_DIR, PAGE_MAP, is_embedded_backend_enabled
 from frontend.services.api_client import DocuSafeAPIClient
+from frontend.services.backend_launcher import (
+    BackendLaunchStatus,
+    ensure_embedded_backend_running,
+    get_managed_backend_manager,
+    sync_streamlit_secrets_to_env,
+)
 from frontend.utils.state import (
     clear_auth_state,
     get_active_page,
@@ -57,7 +63,7 @@ def _sync_authenticated_session() -> None:
     client = DocuSafeAPIClient(
         base_url=st.session_state.get("backend_base_url"),
         api_prefix=st.session_state.get("backend_api_prefix"),
-        timeout_seconds=2.5,
+        timeout_seconds=5.0,
     )
     res = client.get_me(auth_token=token)
     if res.ok:
@@ -77,12 +83,42 @@ def _sync_authenticated_session() -> None:
 
 
 def main() -> None:
-    """Initialize state, validate active auth session, enforce route guard, and render view."""
+    """Initialize state, optionally start managed backend, validate auth session, and render view."""
+    sync_streamlit_secrets_to_env()
     init_session_state()
     inject_global_styles()
-    snapshot = ensure_backend_snapshot(force_refresh=False)
+
+    launch_status: BackendLaunchStatus | None = None
+    if is_embedded_backend_enabled():
+        mgr = get_managed_backend_manager()
+        if mgr.is_warm:
+            launch_status = ensure_embedded_backend_running()
+        else:
+            with st.spinner("Starting DocuMind backend services..."):
+                launch_status = ensure_embedded_backend_running()
+
+    force_snapshot_refresh = bool(launch_status is not None and launch_status.just_started)
+    snapshot = ensure_backend_snapshot(force_refresh=force_snapshot_refresh)
     _sync_authenticated_session()
     render_sidebar(snapshot)
+
+    if launch_status is not None and not launch_status.running:
+        render_error_box(
+            title="Managed Backend Startup Notice",
+            message=launch_status.detail or "Managed FastAPI startup did not complete cleanly.",
+            tone="warning",
+            icon="alert-triangle",
+        )
+    elif launch_status is not None and launch_status.running and not launch_status.ready:
+        render_error_box(
+            title="Backend Partially Ready",
+            message=(
+                launch_status.detail
+                or "FastAPI is online, but /api/v1/ready reported missing model artifacts or Tesseract OCR."
+            ),
+            tone="info",
+            icon="info",
+        )
 
     page_renderers = {
         "dashboard": render_dashboard_view,

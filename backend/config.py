@@ -20,6 +20,7 @@ class Settings(BaseSettings):
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     app_name: str = "DocuMind — Intelligent Document Management & Privacy Protection"
@@ -88,6 +89,47 @@ class Settings(BaseSettings):
         default=False,
         validation_alias="ALLOW_LEGACY_DEV_SESSIONS",
     )
+
+    # Stage 6 Phase 6.7.3 Cloud Model Provisioning & CPU Memory Controls (opt-in)
+    models_auto_provision: bool = Field(
+        default=False,
+        validation_alias="DOCUSAFE_MODELS_AUTO_PROVISION",
+    )
+    models_archive_url: str | None = Field(
+        default=None,
+        validation_alias="DOCUSAFE_MODELS_ARCHIVE_URL",
+    )
+    models_archive_sha256: str | None = Field(
+        default=None,
+        validation_alias="DOCUSAFE_MODELS_ARCHIVE_SHA256",
+    )
+    models_archive_max_bytes: int = Field(
+        default=400 * 1024 * 1024,
+        gt=0,
+        validation_alias="DOCUSAFE_MODELS_ARCHIVE_MAX_BYTES",
+    )
+    models_download_timeout_seconds: float = Field(
+        default=120.0,
+        ge=5.0,
+        le=600.0,
+        validation_alias="DOCUSAFE_MODELS_DOWNLOAD_TIMEOUT_SECONDS",
+    )
+    lazy_model_loading: bool = Field(
+        default=False,
+        validation_alias="DOCUSAFE_LAZY_MODEL_LOADING",
+    )
+    gc_after_heavy_inference: bool = Field(
+        default=False,
+        validation_alias="DOCUSAFE_GC_AFTER_HEAVY_INFERENCE",
+    )
+
+    @field_validator("models_archive_url", "models_archive_sha256", mode="before")
+    @classmethod
+    def _empty_optional_str_to_none(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
 
     @field_validator("pii_model_dir", mode="before")
     @classmethod

@@ -6,7 +6,8 @@ import argparse
 import logging
 import re
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
+from urllib.parse import parse_qs, urlparse
 
 import psycopg
 from pgvector.psycopg import register_vector
@@ -44,6 +45,32 @@ def _resolve_dsn(settings: RAGSettings, dsn_override: str | None = None) -> str:
     return settings.database_url.get_secret_value().strip()
 
 
+def _resolve_connect_kwargs(cfg: RAGSettings, eff_dsn: str) -> dict[str, Any]:
+    """Build PostgreSQL connection kwargs with configurable timeout and Neon TLS safety."""
+    kwargs: dict[str, Any] = {
+        "connect_timeout": cfg.db_connect_timeout_seconds,
+    }
+    has_dsn_sslmode = False
+    host = ""
+    if "://" in eff_dsn:
+        parsed = urlparse(eff_dsn)
+        host = (parsed.hostname or "").lower()
+        qs = {k.lower(): v for k, v in parse_qs(parsed.query).items()}
+        has_dsn_sslmode = "sslmode" in qs
+    else:
+        has_dsn_sslmode = bool(re.search(r"(?:^|\s)sslmode\s*=", eff_dsn, re.IGNORECASE))
+        host_match = re.search(r"(?:^|\s)host\s*=\s*([^\s]+)", eff_dsn, re.IGNORECASE)
+        if host_match:
+            host = host_match.group(1).strip("'\"").lower()
+
+    if not has_dsn_sslmode:
+        if cfg.db_sslmode:
+            kwargs["sslmode"] = cfg.db_sslmode
+        elif host.endswith(".neon.tech"):
+            kwargs["sslmode"] = "require"
+    return kwargs
+
+
 @contextmanager
 def get_db_connection(
     *,
@@ -55,15 +82,16 @@ def get_db_connection(
     """Open a short-lived PostgreSQL connection without logging credentials."""
     cfg = settings or resolve_rag_settings()
     eff_dsn = _resolve_dsn(cfg, dsn)
+    conn_kwargs = _resolve_connect_kwargs(cfg, eff_dsn)
     try:
         conn = psycopg.connect(
             eff_dsn,
-            connect_timeout=cfg.db_connect_timeout_seconds,
             autocommit=autocommit,
+            **conn_kwargs,
         )
     except Exception as exc:
         raise DatabaseConnectionError(
-            f"Failed to connect to local PostgreSQL instance: {type(exc).__name__}"
+            f"Failed to connect to PostgreSQL instance: {type(exc).__name__}"
         ) from exc
 
     try:
@@ -91,7 +119,28 @@ def initialize_database_schema(
     with get_db_connection(settings=cfg, dsn=dsn, register_pgvector=False) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                cur.execute(
+                    """
+                    SELECT n.nspname
+                    FROM pg_extension e
+                    JOIN pg_namespace n ON n.oid = e.extnamespace
+                    WHERE e.extname = 'vector';
+                    """
+                )
+                ext_row = cur.fetchone()
+                if ext_row is None:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                    cur.execute(
+                        """
+                        SELECT n.nspname
+                        FROM pg_extension e
+                        JOIN pg_namespace n ON n.oid = e.extnamespace
+                        WHERE e.extname = 'vector';
+                        """
+                    )
+                    ext_row = cur.fetchone()
+                vec_schema = _validate_identifier(str(ext_row[0]) if ext_row and ext_row[0] else "public")
+
                 if schema != "public":
                     cur.execute(
                         sql.SQL("CREATE SCHEMA IF NOT EXISTS {schema};").format(
@@ -135,12 +184,12 @@ def initialize_database_schema(
                             content_hash TEXT NOT NULL CHECK (char_length(content_hash) = 64),
                             embedding_model TEXT NOT NULL CHECK (char_length(trim(embedding_model)) >= 1),
                             embedding_revision TEXT NOT NULL CHECK (char_length(trim(embedding_revision)) >= 7),
-                            embedding public.vector({dim}) NOT NULL,
+                            embedding {vec_schema}.vector({dim}) NOT NULL,
                             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                             CONSTRAINT uq_document_chunks_doc_idx UNIQUE (document_id, chunk_index)
                         );
                         """
-                    ).format(schema=sql.Identifier(schema))
+                    ).format(schema=sql.Identifier(schema), vec_schema=sql.Identifier(vec_schema))
                 )
 
                 cur.execute(

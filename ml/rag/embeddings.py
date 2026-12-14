@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -176,21 +177,29 @@ class EmbeddingService:
         disable_external_tracing_env()
         self.settings = settings or resolve_rag_settings()
         self._bundle = bundle
+        self._load_lock = threading.Lock()
+
+    def is_loaded(self) -> bool:
+        """Return True if the SentenceTransformer bundle is already loaded in memory."""
+        return self._bundle is not None
 
     def get_model_bundle(self) -> CachedEmbeddingBundle:
         """Return lazily loaded cached SentenceTransformer bundle without reloading."""
-        if self._bundle is None:
-            model_dir = self.settings.resolved_embedding_model_dir()
-            source = str(model_dir) if model_dir.is_dir() else self.settings.embedding_model_name
-            self._bundle = get_cached_embedding_model(
-                source,
-                model_name=self.settings.embedding_model_name,
-                model_revision=self.settings.embedding_model_revision,
-                expected_dimensions=self.settings.embedding_dimensions,
-                expected_max_seq_length=self.settings.embedding_max_seq_length,
-                local_files_only=self.settings.embedding_local_files_only,
-                cpu_threads=self.settings.embedding_cpu_threads,
-            )
+        if self._bundle is not None:
+            return self._bundle
+        with self._load_lock:
+            if self._bundle is None:
+                model_dir = self.settings.resolved_embedding_model_dir()
+                source = str(model_dir) if model_dir.is_dir() else self.settings.embedding_model_name
+                self._bundle = get_cached_embedding_model(
+                    source,
+                    model_name=self.settings.embedding_model_name,
+                    model_revision=self.settings.embedding_model_revision,
+                    expected_dimensions=self.settings.embedding_dimensions,
+                    expected_max_seq_length=self.settings.embedding_max_seq_length,
+                    local_files_only=self.settings.embedding_local_files_only,
+                    cpu_threads=self.settings.embedding_cpu_threads,
+                )
         return self._bundle
 
     def model_info(self) -> EmbeddingModelInfo:

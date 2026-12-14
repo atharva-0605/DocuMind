@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import hmac
 import logging
@@ -55,6 +56,7 @@ from backend.utils.exceptions import (
     ProcessingTimeoutError,
 )
 from ml.config import DOCUMENT_CLASSES, UNKNOWN_CLASS
+from ml.provision_models import has_embedding_artifacts
 from ml.genai.client import GeminiStructuredClient
 from ml.genai.config import disable_external_tracing_env, resolve_genai_settings
 from ml.genai.privacy import (
@@ -194,6 +196,8 @@ async def run_rag_bounded(
     finally:
         if not sem_released:
             rag_semaphore.release()
+        if settings.gc_after_heavy_inference or settings.lazy_model_loading:
+            gc.collect()
 
 
 def parse_rag_document_form(form_fields: Mapping[str, str]) -> str | None:
@@ -316,13 +320,18 @@ class RAGAPIService:
         return self._indexer, self._retriever, self._qa_service
 
     def warm_startup_if_enabled(self) -> None:
-        """Preload embedding model during startup only if RAG_ENABLED=true; never fail Stage 1-3 on error."""
+        """Preload or verify embedding model during startup only if RAG_ENABLED=true."""
         rag_cfg = self._effective_rag_settings()
         if not rag_cfg.rag_enabled:
             return
         try:
             idx, _, _ = self._ensure_rag_stack(rag_cfg)
-            idx.embedder.get_model_bundle()
+            if self.settings.lazy_model_loading:
+                embed_dir = rag_cfg.resolved_embedding_model_dir().resolve()
+                if not has_embedding_artifacts(embed_dir):
+                    raise FileNotFoundError(f"Missing embedding artifacts in {embed_dir}")
+            else:
+                idx.embedder.get_model_bundle()
             self.startup_error = None
         except Exception as exc:
             self.startup_error = f"{type(exc).__name__}: RAG initialization deferred."
@@ -473,8 +482,14 @@ class RAGAPIService:
         embed_ready = False
         try:
             idx, _, _ = self._ensure_rag_stack(rag_cfg)
-            bundle = idx.embedder.get_model_bundle()
-            embed_ready = bundle.embedding_dimensions == rag_cfg.embedding_dimensions
+            if self.settings.lazy_model_loading and not idx.embedder.is_loaded():
+                embed_dir = rag_cfg.resolved_embedding_model_dir().resolve()
+                embed_ready = has_embedding_artifacts(embed_dir) or (
+                    not rag_cfg.embedding_local_files_only
+                )
+            else:
+                bundle = idx.embedder.get_model_bundle()
+                embed_ready = bundle.embedding_dimensions == rag_cfg.embedding_dimensions
         except Exception as exc:
             self.startup_error = f"Embedding check failed ({type(exc).__name__})."
             embed_ready = False

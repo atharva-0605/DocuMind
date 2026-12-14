@@ -847,6 +847,8 @@ async def _stream_and_extract_impl(
         if not cleanup_handed_off:
             _unlink_temp_with_retry(tmp_path)
         await upload.close()
+        if settings.gc_after_heavy_inference or settings.lazy_model_loading:
+            gc.collect()
 
 
 async def stream_and_extract_upload(

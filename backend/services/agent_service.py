@@ -330,15 +330,8 @@ class AgentAPIService:
         """Keep shared Stage 1-4 handles synchronized cleanly without wiping active workflows."""
         if self.model_service.is_ready and self.model_service.predictor_bundle is not None:
             self._container._stage1_bundle = self.model_service.predictor_bundle
-        if self.pii_service.is_ready:
-            try:
-                self._container._pii_bundle = get_cached_pii_model(
-                    model_dir=self.settings.pii_model_dir,
-                    expected_weights_sha256=self.settings.pii_expected_weights_sha256,
-                    cpu_threads=self.settings.pii_cpu_threads,
-                )
-            except Exception:
-                pass
+        if self.pii_service.bundle is not None:
+            self._container._pii_bundle = self.pii_service.bundle
 
         ag_cfg = self._effective_agent_settings()
         ge_client = self._effective_genai_client()
@@ -368,14 +361,15 @@ class AgentAPIService:
                 session_ttl_seconds=child_ttl,
             )
             self._last_genai_key = ge_key
-        elif self._last_genai_key != ge_key:
-            # Update client and cached bundles in place so active child Stage 3 sessions are NEVER wiped!
-            self._container._analysis_service._genai_client = ge_client
+        else:
             if self._container._stage1_bundle is not None:
                 self._container._analysis_service._stage1_bundle = self._container._stage1_bundle
             if self._container._pii_bundle is not None:
                 self._container._analysis_service._pii_bundle = self._container._pii_bundle
-            self._last_genai_key = ge_key
+            if self._last_genai_key != ge_key:
+                # Update client in place so active child Stage 3 sessions are NEVER wiped!
+                self._container._analysis_service._genai_client = ge_client
+                self._last_genai_key = ge_key
 
         rag_cfg = self._effective_rag_settings()
         dsn_val = rag_cfg.database_url.get_secret_value() if rag_cfg.database_url is not None else ""
@@ -736,6 +730,7 @@ class AgentAPIService:
         ag_cfg, orch = self._require_agent_enabled()
         _require_verified_bundle(self.model_service)
         _require_ready_pii_service(self.pii_service)
+        self._sync_container_and_orchestrator()
         sid, owner_id, _ = self._authorize_actor(
             auth_session=auth_session,
             agent_session_id=agent_session_id,
@@ -811,6 +806,7 @@ class AgentAPIService:
         ag_cfg, orch = self._require_agent_enabled()
         _require_verified_bundle(self.model_service)
         _require_ready_pii_service(self.pii_service)
+        self._sync_container_and_orchestrator()
         sid, owner_id, _ = self._authorize_actor(
             auth_session=auth_session,
             agent_session_id=agent_session_id,

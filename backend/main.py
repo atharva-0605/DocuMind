@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import os
 import time
 import uuid
 from collections.abc import Sequence
@@ -29,6 +31,8 @@ from backend.services.pii_service import PIIService
 from backend.services.rag_service import RAGAPIService
 from backend.services.redaction_service import DocumentRedactionService
 from backend.utils.exceptions import APIError
+from ml.provision_models import provision_embedding_model_if_needed, provision_runtime_models_if_needed
+from ml.rag.config import resolve_rag_settings
 
 _logger = logging.getLogger("docusafe.api")
 
@@ -227,6 +231,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         t0 = time.perf_counter()
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         application.state.settings = settings
         application.state.ocr_semaphore = asyncio.Semaphore(settings.max_concurrent_ocr)
         application.state.pii_semaphore = asyncio.Semaphore(settings.max_concurrent_pii)
@@ -235,6 +240,20 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         application.state.agent_semaphore = asyncio.Semaphore(settings.max_concurrent_agents)
         workers: set[asyncio.Task[Any]] = set()
         application.state.active_workers = workers
+
+        if settings.models_auto_provision:
+            try:
+                provision_runtime_models_if_needed(
+                    auto_provision=True,
+                    archive_url=settings.models_archive_url,
+                    archive_sha256=settings.models_archive_sha256,
+                    models_dir=settings.models_dir,
+                    pii_models_dir=settings.pii_model_dir.parent.parent if settings.pii_model_dir else None,
+                    max_bytes=settings.models_archive_max_bytes,
+                    timeout_seconds=settings.models_download_timeout_seconds,
+                )
+            except Exception as exc:
+                _logger.warning("Runtime model provisioning skipped/failed: %s", type(exc).__name__)
 
         svc = ModelService(settings)
         svc.load_active_model()
@@ -263,6 +282,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         application.state.genai_workflow_service = genai_wf_svc
 
+        rag_cfg = resolve_rag_settings()
+        if rag_cfg.rag_enabled and (rag_cfg.embedding_auto_provision or settings.models_auto_provision):
+            try:
+                provision_embedding_model_if_needed(
+                    rag_cfg,
+                    force_enable=settings.models_auto_provision,
+                )
+            except Exception as exc:
+                _logger.warning("Embedding auto-provisioning failed cleanly: %s", type(exc).__name__)
+
         rag_api_svc = RAGAPIService(
             settings,
             model_service=svc,
@@ -281,6 +310,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         )
         agent_api_svc.initialize_startup()
         application.state.agent_api_service = agent_api_svc
+
+        if settings.lazy_model_loading or settings.gc_after_heavy_inference:
+            gc.collect()
 
         auth_svc.register_session_invalidation_callback(genai_wf_svc.invalidate_auth_session)
         auth_svc.register_session_invalidation_callback(rag_api_svc.invalidate_auth_session)
