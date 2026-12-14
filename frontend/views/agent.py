@@ -402,7 +402,13 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
 
     with col_orch:
         st.markdown("#### LangGraph State & Google ADK Status")
-        adk_badge = status_badge_html("ADK Configured" if adk_enabled else "ADK_ENABLED=false", tone="primary" if adk_enabled else "neutral")
+        adk_live = bool(adk_enabled and ag_payload.get("genai_enabled") and ag_payload.get("api_key_configured") is not False)
+        if adk_live:
+            adk_badge = status_badge_html("ADK Enabled", tone="primary")
+        elif adk_enabled:
+            adk_badge = status_badge_html("ADK Gated (Needs GenAI + Key)", tone="warning")
+        else:
+            adk_badge = status_badge_html("ADK_ENABLED=false", tone="neutral")
         last_adk = (wf.get("adk_recommendation") if isinstance(wf, dict) else None) or {}
         last_adk_st = str(last_adk.get("adk_status") or "")
         last_adk_badge = (

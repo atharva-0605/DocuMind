@@ -84,7 +84,7 @@ def _sync_authenticated_session() -> None:
 
 def main() -> None:
     """Initialize state, optionally start managed backend, validate auth session, and render view."""
-    sync_streamlit_secrets_to_env()
+    secrets_applied = sync_streamlit_secrets_to_env()
     init_session_state()
     inject_global_styles()
 
@@ -97,7 +97,9 @@ def main() -> None:
             with st.spinner("Starting DocuMind backend services..."):
                 launch_status = ensure_embedded_backend_running()
 
-    force_snapshot_refresh = bool(launch_status is not None and launch_status.just_started)
+    force_snapshot_refresh = bool(
+        secrets_applied > 0 or (launch_status is not None and launch_status.just_started)
+    )
     snapshot = ensure_backend_snapshot(force_refresh=force_snapshot_refresh)
     _sync_authenticated_session()
     render_sidebar(snapshot)

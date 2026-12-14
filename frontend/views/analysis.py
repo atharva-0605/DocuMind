@@ -180,11 +180,22 @@ def _build_stage3_timeline(wf: dict | None) -> tuple[list[dict[str, str]], int, 
 def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
     """Render Stage 3 analysis upload, workflow progress, extraction/validation cards, and HITL controls."""
     ge_diag = snapshot.services.get("genai")
-    ge_enabled = bool(ge_diag and ge_diag.payload.get("genai_enabled"))
+    ge_payload = ge_diag.payload if ge_diag else {}
+    ge_enabled = bool(ge_payload.get("genai_enabled"))
+    ge_key_ok = ge_payload.get("api_key_configured") is not False
+    if ge_enabled and ge_key_ok:
+        ge_badge = "Gemini Enabled"
+        ge_tone = "success"
+    elif ge_enabled:
+        ge_badge = "Gemini API Key Missing"
+        ge_tone = "warning"
+    else:
+        ge_badge = "GENAI_ENABLED=false (Local Checkpoint Gate Active)"
+        ge_tone = "neutral"
     render_page_header(
         PAGE_MAP["analysis"],
-        right_badge_label="Gemini Enabled" if ge_enabled else "GENAI_ENABLED=false (Local Checkpoint Gate Active)",
-        right_badge_tone="success" if ge_enabled else "neutral",
+        right_badge_label=ge_badge,
+        right_badge_tone=ge_tone,
     )
 
     expired_msg = st.session_state.get("analysis_expired_msg")

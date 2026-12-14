@@ -655,6 +655,8 @@ class AgentAPIService:
             reason = None
             if ag_cfg.adk_enabled and not ge_san["genai_enabled"]:
                 reason = "Agent workflows ready; ADK_ENABLED=true while GENAI_ENABLED=false keeps external ADK calls disabled."
+            elif ag_cfg.adk_enabled and not ge_san["api_key_configured"]:
+                reason = "Agent workflows ready; ADK_ENABLED=true while Gemini API key is missing keeps external ADK calls unavailable."
         else:
             api_status = "degraded"
             http_code = 503

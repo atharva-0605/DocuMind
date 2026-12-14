@@ -945,13 +945,25 @@ class DocuSafeAPIClient:
         if key == "pii":
             return f"Ready ({payload.get('detection_mode', 'hybrid')})" if payload.get("ready") else "Unavailable"
         if key == "genai":
-            return "Enabled" if payload.get("genai_enabled") else "Disabled (GENAI_ENABLED=false)"
+            if not payload.get("genai_enabled"):
+                return "Disabled (GENAI_ENABLED=false)"
+            if payload.get("api_key_configured") is False:
+                return "API Key Missing"
+            return "Enabled"
         if key == "rag":
             st_val = str(payload.get("status", "unknown"))
             return "Ready" if st_val == "ready" else ("Disabled (RAG_ENABLED=false)" if st_val == "disabled" else "Degraded")
         if key == "agents":
             st_val = str(payload.get("status", "unknown"))
-            return "Ready" if st_val == "ready" else ("Disabled (AGENT_ENABLED=false)" if st_val == "disabled" else "Degraded")
+            if st_val == "ready":
+                if "adk_enabled" not in payload:
+                    return "Ready"
+                if payload.get("adk_enabled"):
+                    if payload.get("genai_enabled") and payload.get("api_key_configured") is not False:
+                        return "Ready (LangGraph + ADK)"
+                    return "Ready (ADK Gated)"
+                return "Ready (LangGraph Only)"
+            return "Disabled (AGENT_ENABLED=false)" if st_val == "disabled" else "Degraded"
         return f"HTTP {code}"
 
     # ------------------------------------------------------------------
