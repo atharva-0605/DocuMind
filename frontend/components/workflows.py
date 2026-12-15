@@ -148,15 +148,20 @@ def render_hitl_approval_panel(
     status_tone: str = "warning",
     privacy_warnings: Sequence[str] = (),
     security_badges: Sequence[tuple[str, str]] = (),
+    show_operation_badge: bool = False,
+    show_warnings_box: bool = False,
+    show_security_details: bool = False,
+    privacy_reminder: str | None = None,
+    payload_heading: str = "Information to Be Shared with AI",
     redactions_key: str | None = None,
-    redactions_label: str = "Add Additional Literal Redactions (comma-separated, optional)",
+    redactions_label: str = "Remove Additional Sensitive Words or Values (comma-separated, optional)",
     redactions_placeholder: str = "e.g. Acme Vendor LLC, INV-9921",
     apply_redactions_key: str | None = None,
     apply_redactions_label: str = "Apply Additional Redactions",
     approve_key: str,
-    approve_label: str = "Approve & Send Outbound Payload",
+    approve_label: str = "Approve & Continue",
     reject_key: str,
-    reject_label: str = "Reject & Stay Local",
+    reject_label: str = "Decline & Keep Local",
     cancel_key: str | None = None,
     cancel_label: str = "Cancel",
     extra_approve_disabled: bool = False,
@@ -167,6 +172,16 @@ def render_hitl_approval_panel(
     approve_disabled = (not has_payload) or extra_approve_disabled
 
     badges_html = "".join(status_badge_html(lbl, tone=tn) for lbl, tn in security_badges if lbl)
+    op_badge_html = (
+        status_badge_html(f"Operation: {requested_operation}", tone="primary")
+        if show_operation_badge and requested_operation
+        else ""
+    )
+    badges_row_html = (
+        f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;">{op_badge_html}{badges_html}</div>'
+        if (op_badge_html or badges_html)
+        else ""
+    )
     st.markdown(
         clean_html(
             f"""
@@ -178,25 +193,30 @@ def render_hitl_approval_panel(
                 </div>
                 {status_badge_html(status_label, tone=status_tone)}
               </div>
-              <p style="margin:0 0 0.65rem;font-size:0.86rem;color:var(--ds-text-secondary);line-height:1.5;">
+              <p style="margin:0 0 {"0.65rem" if badges_row_html else "0.1rem"};font-size:0.86rem;color:var(--ds-text-secondary);line-height:1.5;">
                 {escape_html(why_required)}
               </p>
-              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem;">
-                {status_badge_html(f"Operation: {requested_operation}", tone="primary")}
-                {badges_html}
-              </div>
+              {badges_row_html}
             </div>
             """
         ),
         unsafe_allow_html=True,
     )
 
-    if privacy_warnings:
+    if privacy_reminder:
+        render_error_box(
+            title="Privacy Reminder",
+            message=privacy_reminder,
+            tone="info",
+            icon="shield-check",
+        )
+
+    if show_warnings_box and privacy_warnings:
         render_consolidated_notices(privacy_warnings, title="Privacy & Redaction Notices", tone="warning")
 
     st.markdown(
-        '<div style="font-size:0.82rem;font-weight:700;color:var(--ds-text-primary);margin-top:0.2rem;">'
-        "Exact Sanitized Outbound Payload (Read-Only, Untruncated)"
+        f'<div style="font-size:0.84rem;font-weight:700;color:var(--ds-text-primary);margin-top:0.2rem;">'
+        f"{escape_html(payload_heading)}"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -207,10 +227,10 @@ def render_hitl_approval_panel(
         )
     else:
         render_error_box(
-            title="Outbound Payload Missing or Expired",
+            title="Information Not Available for Review",
             message=(
-                "The exact sanitized outbound payload is unavailable or expired. "
-                "Authorization remains disabled (fail-closed) until a valid payload is retrieved."
+                "The privacy-checked text could not be loaded or this review session has expired. "
+                "Approval stays disabled until a fresh review is prepared."
             ),
             tone="error",
         )
@@ -234,14 +254,14 @@ def render_hitl_approval_panel(
                 disabled=not has_payload,
             )
 
-    if payload_sha256 or workflow_id or checkpoint_id:
-        with st.expander("Security & SHA-256 Binding Details", expanded=False):
+    if show_security_details and (payload_sha256 or workflow_id or checkpoint_id):
+        with st.expander("Verification Details", expanded=False):
             if workflow_id:
-                st.caption(f"Workflow / Session ID: `{workflow_id}`")
+                st.caption(f"Session Reference: `{workflow_id}`")
             if checkpoint_id:
                 st.caption(f"Checkpoint Reference: `{checkpoint_id}`")
             if payload_sha256:
-                st.caption(f"Outbound Payload SHA-256 Digest: `{payload_sha256}`")
+                st.caption(f"Payload Verification Digest: `{payload_sha256}`")
 
     if cancel_key:
         c1, c2, c3 = st.columns([1.45, 1.2, 0.95])
@@ -343,17 +363,13 @@ def render_chat_message(
     if not is_user and citations:
         with st.expander(f"Supporting Citations ({len(citations)})", expanded=False):
             for c_idx, cit in enumerate(citations, start=1):
-                doc_name = str(cit.get("document_name") or "Unknown")
-                chunk_id = str(cit.get("chunk_id") or "n/a")
+                doc_name = str(cit.get("document_name") or "Unknown Document")
                 page_txt = f"Page {cit['page_number']}" if cit.get("page_number") is not None else ""
-                sim_val = cit.get("similarity_score")
-                sim_txt = f"Similarity {float(sim_val):.3f}" if sim_val is not None else ""
                 quote = str(cit.get("supporting_quote") or "")
                 pills = "".join(
                     [
-                        status_badge_html(f"Citation {c_idx}", tone="accent"),
+                        status_badge_html(f"Source {c_idx}", tone="accent"),
                         status_badge_html(page_txt, tone="neutral") if page_txt else "",
-                        status_badge_html(sim_txt, tone="primary") if sim_txt else "",
                     ]
                 )
                 st.markdown(
@@ -366,11 +382,8 @@ def render_chat_message(
                             </div>
                             <div style="display:flex;flex-wrap:wrap;gap:0.3rem;">{pills}</div>
                           </div>
-                          <div style="font-size:0.84rem;color:var(--ds-text-secondary);line-height:1.5;margin-bottom:0.25rem;">
+                          <div style="font-size:0.84rem;color:var(--ds-text-secondary);line-height:1.5;">
                             &ldquo;{escape_html(quote)}&rdquo;
-                          </div>
-                          <div style="font-size:0.74rem;color:var(--ds-text-muted);">
-                            Chunk Ref: <code>{escape_html(chunk_id)}</code>
                           </div>
                         </div>
                         """

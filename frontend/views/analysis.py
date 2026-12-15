@@ -10,9 +10,8 @@ from frontend.components import (
     render_empty_state,
     render_error_box,
     render_hitl_approval_panel,
-    render_key_value_grid,
     render_page_header,
-    render_quality_and_structural_advisories,
+    render_structured_extraction_panel,
     render_summary_showcase_card,
     render_upload_area,
     render_validation_results_panel,
@@ -71,19 +70,34 @@ def _sync_analysis_review_if_needed(wf: dict, wf_token: str) -> None:
         handle_api_error(res, title="Failed to Load Checkpoint Review")
 
 
+_STATUS_LABELS: dict[str, str] = {
+    "awaiting_privacy_review": "Awaiting Document Analysis Approval",
+    "awaiting_classification_confirmation": "Awaiting Category Confirmation",
+    "awaiting_summary_authorization": "Awaiting AI Summary Approval",
+    "completed": "Completed",
+    "completed_with_warnings": "Completed with Warnings",
+    "partial_success": "Completed Locally (AI Step Incomplete)",
+    "unsupported_document": "Unsupported Document Type",
+    "rejected": "Declined by User",
+    "cancelled": "Cancelled",
+    "expired": "Session Expired",
+    "failed": "Failed",
+    "paused_external_unavailable": "AI Service Temporarily Unavailable",
+}
+
+
 def _build_stage3_timeline(wf: dict | None) -> tuple[list[dict[str, str]], int, str]:
-    """Derive Stage 3 timeline & progress strictly from actual backend workflow state."""
+    """Derive document analysis timeline & progress cleanly from backend workflow state."""
     if not wf:
         return (
             [
-                {"title": "Stage 1 Classical ML Classification", "detail": "Sorts PDF/OCR text locally into 5 classes or Unknown.", "status": "pending"},
-                {"title": "Stage 2 Hybrid PII Masking", "detail": "Masks personal identifiers & references prior to review.", "status": "pending"},
-                {"title": "Checkpoint A: Privacy Review & Authorization", "detail": "Caller inspects sanitized payload & approves SHA-256.", "status": "pending"},
-                {"title": "Structured Extraction & Decimal Validation", "detail": "Extracts schema fields & verifies totals/dates.", "status": "pending"},
-                {"title": "Checkpoint B: Derived Summary Authorization", "detail": "Independent approval required before summarization.", "status": "pending"},
+                {"title": "Classification & Privacy Protection", "detail": "Identifies the document type and masks personal details locally.", "status": "pending"},
+                {"title": "Review & Approve Document Analysis", "detail": "Review the privacy-checked text before sending to AI.", "status": "pending"},
+                {"title": "Extract Information & Validate Consistency", "detail": "Extracts structured fields and checks arithmetic and dates.", "status": "pending"},
+                {"title": "Review & Approve AI Summary", "detail": "Independent approval before generating a concise summary.", "status": "pending"},
             ],
             0,
-            "Idle (No Active Analysis Workflow)",
+            "Ready — Upload a document to start",
         )
 
     status = str(wf.get("workflow_status", ""))
@@ -152,12 +166,39 @@ def _build_stage3_timeline(wf: dict | None) -> tuple[list[dict[str, str]], int, 
         s_b = "pending"
 
     steps = [
-        {"title": "Stage 1 Classification & Stage 2 PII Masking", "detail": f"Selected type: {wf.get('selected_document_type', 'Unknown')}", "status": "completed"},
-        {"title": "Checkpoint A: Outbound Privacy Review", "detail": "Inspect sanitized text & SHA-256 before extraction/fallback.", "status": s_a},
-        {"title": "Category Confirmation (If Semantic Fallback)", "detail": f"Classification source: {wf.get('classification_source', 'stage1')}", "status": s_cls_conf},
-        {"title": "Structured Extraction & Deterministic Validation", "detail": "Schema-bound extraction and Decimal/date verification.", "status": s_ext},
-        {"title": "Checkpoint B: Derived Summary Authorization", "detail": "Independent SHA-256 authorization for executive summary.", "status": s_b},
+        {
+            "title": "Classification & Privacy Protection",
+            "detail": f"Detected category: {wf.get('selected_document_type', 'Unknown')}",
+            "status": "completed",
+        },
+        {
+            "title": "Review & Approve Document Analysis",
+            "detail": "Confirm masked text before external AI extraction.",
+            "status": s_a,
+        },
     ]
+    if s_cls_conf in ("awaiting_approval", "completed"):
+        steps.append(
+            {
+                "title": "Category Confirmation",
+                "detail": "Verify suggested category for accurate field extraction.",
+                "status": s_cls_conf,
+            }
+        )
+    steps.extend(
+        [
+            {
+                "title": "Extract Information & Validate Consistency",
+                "detail": "Structured field extraction and consistency checks.",
+                "status": s_ext,
+            },
+            {
+                "title": "Review & Approve AI Summary",
+                "detail": "Separate confirmation before generating the final summary.",
+                "status": s_b,
+            },
+        ]
+    )
 
     pct_map = {
         "awaiting_privacy_review": 35,
@@ -174,7 +215,8 @@ def _build_stage3_timeline(wf: dict | None) -> tuple[list[dict[str, str]], int, 
         "paused_external_unavailable": 60,
     }
     pct = pct_map.get(status, 40)
-    return steps, pct, f"Workflow {wf.get('workflow_id', '')}: {status}"
+    readable_status = _STATUS_LABELS.get(status, status.replace("_", " ").title() or "In Progress")
+    return steps, pct, readable_status
 
 
 def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
@@ -184,13 +226,13 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
     ge_enabled = bool(ge_payload.get("genai_enabled"))
     ge_key_ok = ge_payload.get("api_key_configured") is not False
     if ge_enabled and ge_key_ok:
-        ge_badge = "Gemini Enabled"
+        ge_badge = "AI Ready"
         ge_tone = "success"
     elif ge_enabled:
-        ge_badge = "Gemini API Key Missing"
+        ge_badge = "AI Configuration Incomplete"
         ge_tone = "warning"
     else:
-        ge_badge = "GENAI_ENABLED=false (Local Checkpoint Gate Active)"
+        ge_badge = "Local Privacy Mode"
         ge_tone = "neutral"
     render_page_header(
         PAGE_MAP["analysis"],
@@ -215,23 +257,25 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
 
     col_up, col_flow = st.columns([1.0, 1.05], gap="large")
     with col_up:
-        st.markdown("#### Upload Document & Privacy Gate Options")
+        st.markdown("#### Upload Document & Privacy Options")
         uploaded = render_upload_area(
             key="analysis_upload_file",
-            label="Upload PDF/Image for single-pass Stage 1 + Stage 2 + Stage 3 analysis",
+            label="Upload a PDF or image to classify, mask personal details, extract fields, and summarize",
         )
+        mode_labels = {m[0]: m[1] for m in MASKING_MODES}
         mode_sel = st.selectbox(
-            "Masking Mode",
+            "Privacy Masking Style",
             options=[m[0] for m in MASKING_MODES],
+            format_func=lambda v: mode_labels.get(v, str(v)),
             key="analysis_mask_mode",
         )
         c1, c2 = st.columns(2)
         with c1:
-            mask_dates = st.checkbox("Mask Dates", value=False, key="analysis_mask_dates")
+            mask_dates = st.checkbox("Also Mask Dates", value=False, key="analysis_mask_dates")
         with c2:
-            mask_inst = st.checkbox("Mask Orgs / Headers", value=False, key="analysis_mask_orgs")
+            mask_inst = st.checkbox("Also Mask Organization Names", value=False, key="analysis_mask_orgs")
         caller_red_str = st.text_input(
-            "Additional Literal Redactions (comma-separated)",
+            "Additional Words or IDs to Mask (comma-separated, optional)",
             placeholder="e.g., REC-551100, Tuition Account",
             key="analysis_caller_redactions",
         )
@@ -251,7 +295,7 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                 st.session_state["analysis_workflow_token"] = None
                 st.session_state["analysis_review"] = None
                 st.session_state["analysis_expired_msg"] = None
-                with st.spinner("Running local Stage 1 & Stage 2 and preparing Checkpoint A..."):
+                with st.spinner("Classifying document and protecting sensitive details locally..."):
                     res = api_client().start_analysis(
                         auth_token=require_token(),
                         filename=uploaded.name,
@@ -310,7 +354,7 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                     handle_api_error(res, title="Status Refresh Failed")
         with b_cancel:
             if st.button(
-                "Cancel & Purge",
+                "Clear & Reset",
                 key="analysis_cancel_btn",
                 type="secondary",
                 width="stretch",
@@ -328,63 +372,73 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                 st.rerun()
 
     with col_flow:
-        st.markdown("#### Analysis Pipeline Progress")
+        st.markdown("#### Analysis Progress")
         tl_steps, pct, lbl = _build_stage3_timeline(wf)
         render_ai_processing_indicator(label=lbl, progress_percent=pct)
         st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
         render_workflow_timeline(tl_steps)
 
     if isinstance(wf, dict):
-        if wf.get("workflow_status") == "partial_success":
-            done_steps = ", ".join(wf.get("completed_steps") or []) or "local classification/PII"
+        wf_st_top = str(wf.get("workflow_status", ""))
+        if wf_st_top == "partial_success":
             render_error_box(
-                title="Local Processing Completed — External AI Step Incomplete",
+                title="Local Processing Complete — AI Step Not Finished",
                 message=(
-                    f"Completed steps ({done_steps}) remain preserved cleanly. "
-                    "External Gemini processing did not complete or was declined; no unverified AI fields were fabricated."
+                    "Your document classification and privacy protection results remain available. "
+                    "The external AI step did not run or was declined, and no details were guessed."
                 ),
                 tone="warning",
             )
-        for w in wf.get("warnings") or []:
-            render_error_box(title="Workflow Advisory", message=str(w), tone="warning")
-        orig_cls = wf.get("original_classification") or {}
-        render_quality_and_structural_advisories(
-            ocr_quality_report=wf.get("ocr_quality_report"),
-            extraction_quality_flags=wf.get("extraction_quality_flags"),
-            structural_conflict_detected=bool(orig_cls.get("structural_conflict_detected")),
-            conflicting_evidence=orig_cls.get("conflicting_evidence"),
-            structural_advisory_note=orig_cls.get("structural_advisory_note"),
-            structural_assessment=orig_cls.get("structural_assessment"),
-            manual_review_recommended=bool(orig_cls.get("manual_review_recommended", False)),
-            expander_title="Technical Quality & Classification Details",
-        )
+        elif wf_st_top == "paused_external_unavailable":
+            render_error_box(
+                title="External AI Service Temporarily Unavailable",
+                message=(
+                    "Local classification and privacy masking completed safely, but the AI service "
+                    "could not be reached. Please try again later."
+                ),
+                tone="warning",
+            )
+        elif wf_st_top == "unsupported_document":
+            render_error_box(
+                title="Unsupported Document Category",
+                message="Automatic analysis supports Invoice, Receipt, Resume, Letter, and Form documents.",
+                tone="warning",
+            )
+        elif wf_st_top == "failed":
+            render_error_box(
+                title="Analysis Could Not Complete",
+                message="An unexpected error occurred during processing. Check the status details below or upload again.",
+                tone="error",
+            )
 
     st.markdown("<div style='height:0.9rem;'></div>", unsafe_allow_html=True)
     tab_hitl, tab_ext, tab_val, tab_sum = st.tabs(
-        ["Privacy Review & Approval", "Structured Extraction", "Deterministic Validation", "AI Summary"]
+        ["Privacy Review & Approval", "Structured Extraction", "Document Validation", "AI Summary"]
     )
 
     with tab_hitl:
         if not wf:
             render_empty_state(
-                title="No Active Analysis Workflow",
-                description="Upload a document and click Start Analysis Workflow to begin Checkpoint A inspection.",
+                title="No Active Analysis",
+                description="Upload a document and click Start Analysis Workflow to begin.",
                 icon="shield-check",
-                badge="Standby",
+                badge="Ready",
             )
         elif wf.get("workflow_status") == "awaiting_classification_confirmation":
             sem = wf.get("semantic_classification") or {}
             orig = wf.get("original_classification") or {}
+            score_val = sem.get("confidence")
+            score_str = f"{float(score_val) * 100:.0f}%" if score_val is not None else "Not available"
             st.markdown(
                 clean_html(
                     f"""
                     <div class="ds-card" style="margin-bottom:0.85rem;">
-                      <div style="font-weight:800;font-size:1.0rem;margin-bottom:0.45rem;">Manual Category Confirmation Required</div>
+                      <div style="font-weight:800;font-size:1.0rem;margin-bottom:0.45rem;">Confirm Document Category</div>
                       <div style="font-size:0.84rem;color:var(--ds-text-secondary);line-height:1.5;">
-                        <strong>Stage 1 Outcome:</strong> {escape_html(str(orig.get("predicted_label", "Unknown")))}<br>
-                        <strong>Gemini Semantic Suggestion:</strong> {escape_html(str(sem.get("suggested_label", "None")))}
-                        (Score: {escape_html(str(sem.get("confidence", "n/a")))})<br>
-                        <strong>Reasoning:</strong> {escape_html(str(sem.get("reasoning", "No reasoning provided.")))}
+                        <strong>Initial Prediction:</strong> {escape_html(str(orig.get("predicted_label", "Unknown")))}<br>
+                        <strong>AI Suggested Category:</strong> {escape_html(str(sem.get("suggested_label", "None")))}
+                        (Confidence: {escape_html(score_str)})<br>
+                        <strong>Reason:</strong> {escape_html(str(sem.get("reasoning", "No reasoning provided.")))}
                       </div>
                     </div>
                     """
@@ -395,7 +449,7 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
             c_conf1, c_conf2 = st.columns([1.2, 1.0])
             with c_conf1:
                 chosen_cat = st.selectbox(
-                    "Or override category manually",
+                    "Or choose a different category",
                     options=list(CLASSIFICATION_OUTCOMES),
                     index=(list(CLASSIFICATION_OUTCOMES).index(suggested) if suggested in CLASSIFICATION_OUTCOMES else 0),
                     key="analysis_confirm_cat_select",
@@ -408,7 +462,7 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                     width="stretch",
                     disabled=(suggested not in SUPPORTED_DOCUMENT_CLASSES),
                 ):
-                    with st.spinner("Running Stage 3 extraction & validation..."):
+                    with st.spinner("Extracting details and validating consistency..."):
                         r_conf = api_client().confirm_analysis_classification(
                             auth_token=require_token(),
                             workflow_id=wf["workflow_id"],
@@ -423,12 +477,12 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                     else:
                         handle_api_error(r_conf, title="Classification Confirmation Failed")
             if st.button(
-                f"Apply Manual Category ({chosen_cat})",
+                f"Use Selected Category ({chosen_cat})",
                 key="analysis_apply_manual_cat_btn",
                 type="secondary",
                 width="stretch",
             ):
-                with st.spinner("Running Stage 3 extraction with manual category..."):
+                with st.spinner("Extracting details with selected category..."):
                     r_man = api_client().confirm_analysis_classification(
                         auth_token=require_token(),
                         workflow_id=wf["workflow_id"],
@@ -454,7 +508,7 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
 
             blocking = list(rev.get("blocking_privacy_concerns") or [])
             if blocking:
-                render_consolidated_notices(blocking, title="Blocking Privacy Concerns", tone="error")
+                render_consolidated_notices(blocking, title="Action Required Before Sharing", tone="error")
 
             man_override_opt = None
             confirm_sem = False
@@ -462,10 +516,10 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                 c_opt1, c_opt2 = st.columns(2)
                 with c_opt1:
                     default_ovr = st.session_state.get("classification_manual_override")
-                    opts = ["None (Use Workflow Default)", *SUPPORTED_DOCUMENT_CLASSES]
+                    opts = ["None (Use Detected Category)", *SUPPORTED_DOCUMENT_CLASSES]
                     def_idx = opts.index(default_ovr) if default_ovr in opts else 0
                     chosen_a_cat = st.selectbox(
-                        "Optional Category Override on Authorization",
+                        "Optional Category Override",
                         options=opts,
                         index=def_idx,
                         key="analysis_cp_a_cat_ovr",
@@ -473,41 +527,55 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                     man_override_opt = None if chosen_a_cat.startswith("None") else chosen_a_cat
                 with c_opt2:
                     confirm_sem = st.checkbox(
-                        "Auto-confirm Gemini semantic suggestion (if fallback runs)",
+                        "Accept suggested category automatically if needed",
                         value=False,
                         key="analysis_cp_a_confirm_sem",
                     )
 
             approval_key = f"analysis:{wf['workflow_id']}:{cp}:{sha}"
             already_handled = is_approval_key_handled(approval_key)
+            is_cp_a = cp == "checkpoint_a"
+            gate_title = "Review & Approve Document Analysis" if is_cp_a else "Review & Approve AI Summary"
             why_txt = (
-                "Checkpoint A authorizes sending ONLY the sanitized Stage 2 document text below to Gemini for structured extraction."
-                if cp == "checkpoint_a"
-                else "Checkpoint B authorizes sending ONLY verified masked facts below to Gemini for executive summarization."
+                "Review the privacy-masked document text below before approving AI extraction."
+                if is_cp_a
+                else "Review the verified facts below before approving AI summary generation."
             )
+            privacy_note = (
+                "Automated masking reduces personal details, but may not catch every identifier. "
+                "Please review the text carefully and remove anything you do not want shared with external AI."
+            )
+            approve_btn_lbl = "Approve & Analyze Document" if is_cp_a else "Approve & Generate Summary"
+            reject_btn_lbl = "Decline & Keep Local"
+
             gate_act = render_hitl_approval_panel(
-                title=f"Human Authorization Gate: {cp.replace('_', ' ').title()}",
+                title=gate_title,
                 why_required=why_txt,
                 requested_operation=op or "pending",
                 outbound_payload=preview,
                 payload_sha256=sha,
                 workflow_id=wf["workflow_id"],
                 checkpoint_id=cp,
-                status_label=str(wf.get("workflow_status", "")).replace("_", " ").title(),
+                status_label="Awaiting Approval",
                 status_tone="warning",
                 privacy_warnings=rev.get("privacy_warnings") or (),
                 security_badges=[
-                    (f"Doc Type: {wf.get('selected_document_type', 'Unknown')}", "neutral"),
+                    (f"Category: {wf.get('selected_document_type', 'Unknown')}", "neutral"),
                 ],
+                show_operation_badge=False,
+                show_warnings_box=False,
+                show_security_details=False,
+                privacy_reminder=privacy_note,
+                payload_heading="Information to Be Shared with AI",
                 redactions_key=f"analysis_extra_red_{cp}",
-                redactions_label="Apply Additional Literal Redactions Before Approval (forces fresh review)",
-                redactions_placeholder="Comma-separated exact strings to scrub",
+                redactions_label="Remove Additional Words or Values Before Approval (comma-separated, optional)",
+                redactions_placeholder="Comma-separated exact strings to hide",
                 apply_redactions_key=f"analysis_apply_red_{cp}_btn",
                 apply_redactions_label="Apply Redactions",
                 approve_key=f"analysis_approve_{cp}_btn",
-                approve_label=f"Approve & Execute {cp.replace('_', ' ').title()}",
+                approve_label=approve_btn_lbl,
                 reject_key=f"analysis_reject_{cp}_btn",
-                reject_label=f"Reject {cp.replace('_', ' ').title()} (Preserve Local Results)",
+                reject_label=reject_btn_lbl,
                 extra_approve_disabled=(not sha or payload_missing or already_handled),
             )
 
@@ -533,7 +601,7 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
 
             if gate_act["approved"]:
                 mark_approval_key_handled(approval_key)
-                with st.spinner("Verifying SHA-256 server-side and executing authorized Stage 3 step..."):
+                with st.spinner("Running authorized AI step..."):
                     r_ok = api_client().authorize_analysis(
                         auth_token=require_token(),
                         workflow_id=wf["workflow_id"],
@@ -551,7 +619,7 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                     invalidate_dashboard_cache()
                     st.rerun()
                 else:
-                    handle_api_error(r_ok, title="Checkpoint Authorization Failed")
+                    handle_api_error(r_ok, title="Approval Failed")
             elif gate_act["rejected"]:
                 mark_approval_key_handled(approval_key)
                 r_no = api_client().authorize_analysis(
@@ -569,17 +637,25 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
                     invalidate_dashboard_cache()
                     st.rerun()
                 else:
-                    handle_api_error(r_no, title="Rejection Request Failed")
+                    handle_api_error(r_no, title="Decline Request Failed")
         else:
+            st_code = str(wf.get("workflow_status", ""))
+            st_human = _STATUS_LABELS.get(st_code, st_code.replace("_", " ").title())
+            st_tone = (
+                "success"
+                if st_code in ("completed", "completed_with_warnings")
+                else ("error" if st_code == "failed" else "warning")
+            )
             st.markdown(
                 clean_html(
                     f"""
                     <div class="ds-card-static">
-                      <div style="font-weight:700;margin-bottom:0.35rem;">Workflow Status: {escape_html(str(wf.get("workflow_status", "")))}</div>
-                      <div style="font-size:0.84rem;color:var(--ds-text-secondary);">
-                        Category: <strong>{escape_html(str(wf.get("selected_document_type", "Unknown")))}</strong> |
-                        Source: <strong>{escape_html(str(wf.get("classification_source", "")))}</strong> |
-                        Completed steps: {escape_html(", ".join(wf.get("completed_steps") or []))}
+                      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.35rem;">
+                        <span style="font-weight:700;">Analysis Status</span>
+                        {status_badge_html(st_human, tone=st_tone)}
+                      </div>
+                      <div style="font-size:0.86rem;color:var(--ds-text-secondary);">
+                        Document Category: <strong>{escape_html(str(wf.get("selected_document_type", "Unknown")))}</strong>
                       </div>
                     </div>
                     """
@@ -593,66 +669,56 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
             ext_st = str(ext.get("extraction_status") or "")
             if ext_st.startswith("failed_") or ext_st == "rejected_unsupported_evidence":
                 render_error_box(
-                    title=f"AI Extraction Unavailable ({ext_st})",
+                    title="AI Extraction Unavailable",
                     message=(
-                        f"Local classification and PII protection completed, but AI extraction stopped safely: "
-                        f"{ext.get('blocker_reason') or ext_st}"
+                        f"Local classification and privacy protection completed, but AI extraction stopped safely: "
+                        f"{ext.get('blocker_reason') or 'Unable to verify extracted details against the document.'}"
                     ),
                     tone="warning",
                 )
             else:
                 doc_cat = str(wf.get("selected_document_type") or "Document")
-                render_key_value_grid(
-                    title=f"Extracted {doc_cat} Fields",
-                    data=ext,
-                    icon="sparkles",
-                    badge=doc_cat,
-                    badge_tone="primary",
-                )
-            with st.expander("Advanced Technical Details (Raw Extraction JSON)", expanded=False):
-                st.json(ext)
+                render_structured_extraction_panel(ext, document_category=doc_cat)
         elif ext:
-            st.json(ext)
-        else:
-            st.markdown(
-                '<div style="margin-bottom:0.75rem;display:flex;gap:0.35rem;flex-wrap:wrap;">'
-                + "".join(status_badge_html(f"{c} Schema", tone="primary") for c in SUPPORTED_DOCUMENT_CLASSES)
-                + "</div>",
-                unsafe_allow_html=True,
+            render_error_box(
+                title="Structured Extraction Unavailable",
+                message="Extracted details were not in a displayable format.",
+                tone="warning",
             )
+        else:
             render_empty_state(
-                title="No Structured Extraction Data Yet",
-                description="Extraction results, supporting quotes, and missing-field indicators appear after Checkpoint A authorization succeeds.",
+                title="No Extracted Information Yet",
+                description="Structured fields and supporting evidence appear here after you approve document analysis.",
                 icon="sparkles",
-                badge="Awaiting Authorized Extraction",
+                badge="Waiting for Approval",
             )
 
     with tab_val:
         val = wf.get("validation_result") if isinstance(wf, dict) else None
         if isinstance(val, dict) and val:
             render_validation_results_panel(val)
-            with st.expander("Advanced Technical Details (Raw Validation JSON)", expanded=False):
-                st.json(val)
         elif val:
-            st.json(val)
+            render_error_box(
+                title="Document Validation Unavailable",
+                message="Validation details were not available.",
+                tone="warning",
+            )
         else:
             render_empty_state(
-                title="No Validation Checks Executed Yet",
-                description="Deterministic Decimal arithmetic, tax/subtotal totals, and date consistency checks run after extraction.",
+                title="No Validation Results Yet",
+                description="Totals, tax, and date consistency checks run automatically after document extraction.",
                 icon="check-circle",
-                badge="Pending Extraction",
+                badge="Pending",
             )
 
     with tab_sum:
         dsum = wf.get("document_summary") if isinstance(wf, dict) else None
         if isinstance(dsum, dict):
             render_summary_showcase_card(dsum)
-            with st.expander("Advanced Technical Details (Raw Summary JSON)", expanded=False):
-                st.json(dsum)
         else:
             render_empty_state(
-                title="No AI-Generated Summary Available",
-                description="Summary generation requires explicit Checkpoint B approval and GENAI_ENABLED=true.",
+                title="No AI Summary Yet",
+                description="Generate an AI summary after approving extraction and confirming the summary review step.",
                 icon="file-text",
-                badge="Awaiting Checkpoint B",
+                badge="Waiting for Approval",
             )

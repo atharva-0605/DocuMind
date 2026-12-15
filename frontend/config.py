@@ -66,15 +66,38 @@ MASKING_MODES: tuple[tuple[str, str, str], ...] = (
 )
 
 WORKFLOW_INTENTS: tuple[tuple[str, str, str], ...] = (
-    ("document_classification", "Document Classification", "Local Stage 1 V2 sorting into 5 classes or Unknown."),
-    ("privacy_inspection_and_masking", "Privacy Inspection & Masking", "Stage 2 DistilBERT hybrid detection + masking."),
-    ("privacy_inspection", "Privacy Inspection Only", "Scan offsets & entity counts without modifying text."),
-    ("privacy_masking", "Privacy Masking", "Mask sensitive entities across selected categories."),
-    ("document_analysis_and_validation", "Document Analysis & Validation", "Privacy-gated Stage 3 extraction and Decimal validation."),
-    ("document_indexing", "Document Indexing", "Chunk, embed (384-D MiniLM), and index into pgvector."),
-    ("document_search", "Semantic Search", "Owner-scoped exact cosine search across indexed chunks."),
-    ("grounded_question_answering", "Grounded Question Answering", "Two-step privacy-authorized RAG Q&A with citations."),
-    ("combined_document_analysis", "Combined End-to-End Analysis", "Classification, PII scan, and multi-checkpoint extraction/summary."),
+    ("document_classification", "Document Classification", "Sort into Invoice, Receipt, Resume, Letter, Form, or Unknown."),
+    ("privacy_inspection_and_masking", "Privacy Inspection & Masking", "Detect and mask personal or sensitive information locally."),
+    ("privacy_inspection", "Privacy Inspection Only", "Detect sensitive information without modifying text."),
+    ("privacy_masking", "Privacy Masking", "Mask sensitive information across selected categories."),
+    ("document_analysis_and_validation", "Document Analysis & Validation", "Extract structured details and validate document consistency."),
+    ("document_indexing", "Document Indexing", "Save a privacy-masked document to your Document Library."),
+    ("document_search", "Search Documents", "Find relevant sections across your saved documents."),
+    ("grounded_question_answering", "Document Question Answering", "Answer questions from your saved documents with citations."),
+    ("combined_document_analysis", "Combined Document Analysis", "Classify, protect privacy, extract details, validate, and summarize."),
+)
+
+EXPLICIT_AGENT_WORKFLOWS: tuple[tuple[str, str, str], ...] = (
+    (
+        "combined_document_analysis",
+        "Combined Document Analysis",
+        "Classify the document, protect sensitive details, extract structured information, validate consistency, and generate an AI summary.",
+    ),
+    (
+        "document_analysis_and_validation",
+        "Document Analysis & Validation",
+        "Extract structured fields and validate totals, dates, and required details after your approval.",
+    ),
+    (
+        "privacy_inspection_and_masking",
+        "Privacy Inspection & Masking",
+        "Detect and mask personal or sensitive details locally without sending anything to external AI.",
+    ),
+    (
+        "grounded_question_answering",
+        "Document Question Answering",
+        "Answer questions using your saved documents with supporting citations after your approval.",
+    ),
 )
 
 
@@ -94,56 +117,56 @@ NAV_PAGES: tuple[NavPage, ...] = (
     NavPage(
         key="dashboard",
         title="Dashboard",
-        subtitle="Workspace overview, privacy posture, and live Stage 1–5 service diagnostics.",
+        subtitle="Workspace overview, recent document activity, and privacy controls.",
         icon="layout-dashboard",
         breadcrumb="Workspace / Overview",
     ),
     NavPage(
         key="classification",
         title="Document Classification",
-        subtitle="Sort PDFs and scans into Invoice, Receipt, Resume, Letter, Form, or Unknown.",
+        subtitle="Sort PDFs and images into Invoice, Receipt, Resume, Letter, Form, or flag Unknown documents.",
         icon="file-check",
         breadcrumb="Workspace / Classification",
     ),
     NavPage(
         key="privacy",
         title="Privacy Protection",
-        subtitle="Detect and apply reversible text-level PII masking across canonical and Indian entities.",
+        subtitle="Mask sensitive text or permanently redact personal details in PDF and image files.",
         icon="shield-check",
         breadcrumb="Workspace / Privacy Protection",
     ),
     NavPage(
         key="analysis",
         title="Document Analysis",
-        subtitle="Resumable structured extraction, deterministic validation, and two-checkpoint privacy review.",
+        subtitle="Extract structured details, verify document consistency, and generate privacy-reviewed summaries.",
         icon="sparkles",
         breadcrumb="Workspace / Document Analysis",
     ),
     NavPage(
         key="library",
         title="Document Library",
-        subtitle="Browse, inspect, filter, search, and delete owner-scoped pgvector documents.",
+        subtitle="Protect, save, browse, search, and manage your saved documents.",
         icon="folder-search",
         breadcrumb="Workspace / Document Library",
     ),
     NavPage(
         key="chatbot",
         title="AI Chatbot",
-        subtitle="Citation-grounded RAG Q&A with explicit outbound payload review before Gemini dispatch.",
+        subtitle="Ask questions about your saved documents with citation-backed answers and privacy review.",
         icon="message-square",
         breadcrumb="Workspace / AI Chatbot",
     ),
     NavPage(
         key="agent",
         title="AI Agent",
-        subtitle="LangGraph orchestration and bounded Google ADK intent workflow with HITL checkpoints.",
+        subtitle="Run guided multi-step document workflows using natural language or preset tasks.",
         icon="workflow",
         breadcrumb="Workspace / AI Agent",
     ),
     NavPage(
         key="settings",
         title="Settings",
-        subtitle="Profile overview, privacy preferences, live readiness, and session controls.",
+        subtitle="Profile overview, privacy defaults, password security, and service availability.",
         icon="settings",
         breadcrumb="Workspace / Settings",
     ),

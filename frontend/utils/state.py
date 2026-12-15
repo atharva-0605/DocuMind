@@ -111,9 +111,8 @@ def sync_preferences_to_widgets(prefs: dict[str, Any]) -> None:
         st.session_state["privacy_mask_mode"] = mode
         st.session_state["analysis_mask_mode"] = mode
         st.session_state["agent_mask_mode"] = mode
-    prof = str(prefs.get("detection_profile", "hybrid_document_aware"))
-    if prof in ("hybrid_document_aware", "hybrid_default", "neural_fallback"):
-        st.session_state["privacy_profile_select"] = prof
+    # Standardize frontend detection profile to hybrid_document_aware for all accounts
+    prefs["detection_profile"] = "hybrid_document_aware"
     st.session_state["privacy_indian_toggle"] = bool(prefs.get("include_indian_pii", True))
 
 
@@ -128,12 +127,13 @@ def apply_auth_session(payload: dict[str, Any]) -> None:
     st.session_state["dashboard_summary"] = None
 
     user_prefs = user.get("preferences")
+    merged = dict(_DEFAULT_PREFERENCES)
     if isinstance(user_prefs, dict):
-        merged = dict(_DEFAULT_PREFERENCES)
         merged.update(user_prefs)
-        st.session_state["privacy_preferences"] = merged
-        st.session_state["_last_synced_server_prefs"] = dict(merged)
-        sync_preferences_to_widgets(merged)
+    merged["detection_profile"] = "hybrid_document_aware"
+    st.session_state["privacy_preferences"] = merged
+    st.session_state["_last_synced_server_prefs"] = dict(merged)
+    sync_preferences_to_widgets(merged)
 
 
 def clear_auth_state(*, notice: str | None = None) -> None:

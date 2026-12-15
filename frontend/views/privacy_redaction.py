@@ -10,7 +10,6 @@ import streamlit as st
 from frontend.components import (
     render_empty_state,
     render_error_box,
-    render_quality_and_structural_advisories,
     render_redaction_drawing_canvas,
     render_stat_cards,
     render_upload_area,
@@ -184,7 +183,7 @@ def _submit_manual_box(
         st.session_state["redaction_feedback"] = (
             "success",
             "Manual Redaction Region Added",
-            f"Added [{category}] on Page {int(page)} ({nx0:.2f}, {ny0:.2f} -> {nx1:.2f}, {ny1:.2f}).",
+            f"Added {category} redaction box on Page {int(page)}.",
         )
         st.rerun()
     elif r_add.error_code == "DUPLICATE_REDACTION_REGION":
@@ -203,11 +202,10 @@ def _submit_manual_box(
 def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_ready: bool) -> None:
     """Render local upload, PII localization, mouse-drawing & region editing, preview, verify & download."""
     render_error_box(
-        title="Local Permanent Redaction & Human Verification Guarantee",
+        title="Local Permanent Redaction Notice",
         message=(
-            "All PDF/image extraction, localization, black-box scrubbing, and integrity verification run strictly "
-            "locally with zero external AI calls. Automatic detection may miss sensitive items—review every page "
-            "and inspect previews before generating and sharing your protected document."
+            "All redaction and verification run locally on your file to produce a redacted PDF. "
+            "Automatic detection may miss sensitive details—review every page preview before confirming."
         ),
         tone="info",
         icon="shield-check",
@@ -246,19 +244,15 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
             key=f"redaction_upload_file_{red_nonce}",
             label="Upload PDF, PNG, JPG, JPEG, or TIFF for permanent redaction",
         )
-        with st.expander("Detector Profile & Category Filters", expanded=False):
+        with st.expander("Category Filters", expanded=False):
             prefs = st.session_state.get("privacy_preferences") or {}
-            prof_opts = ["hybrid_document_aware", "hybrid_default", "neural_fallback"]
-            def_prof = str(prefs.get("detection_profile", "hybrid_document_aware"))
-            prof_idx = prof_opts.index(def_prof) if def_prof in prof_opts else 0
-            det_prof = st.selectbox("Detection Profile", options=prof_opts, index=prof_idx, key="redaction_profile_select")
             cat_filter = st.multiselect(
-                "Categories & Indian Subtypes (empty = all)",
+                "Sensitive Information Categories (empty = all)",
                 options=[*PII_CANONICAL_CATEGORIES, *PII_INDIAN_SUBTYPES],
                 key="redaction_cat_filter",
             )
             inc_indian = st.checkbox(
-                "Enable Indian PII Rules (AADHAAR, PAN, UPI_ID)",
+                "Enable Indian ID & Payment Rules (Aadhaar, PAN, UPI ID)",
                 value=bool(prefs.get("include_indian_pii", True)),
                 key="redaction_indian_toggle",
             )
@@ -276,8 +270,7 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                 if up_err:
                     render_error_box(title="Upload Validation Failed", message=up_err, tone="error")
                 else:
-                    eff_prof = "hybrid_document_aware" if det_prof == "neural_fallback" else det_prof
-                    with st.spinner("Extracting coordinates, detecting Stage 2 PII, and mapping boxes locally..."):
+                    with st.spinner("Scanning document locally and marking sensitive areas..."):
                         r_prep = api_client().prepare_redaction(
                             auth_token=require_token(),
                             filename=up_file.name,
@@ -285,8 +278,8 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                             mime_type=up_file.type or guess_upload_mime(up_file.name),
                             categories=cat_filter or None,
                             include_indian_pii=inc_indian,
-                            detection_profile=eff_prof,
-                            use_neural_fallback=(det_prof == "neural_fallback"),
+                            detection_profile="hybrid_document_aware",
+                            use_neural_fallback=False,
                         )
                     if r_prep.ok:
                         clear_redaction_working_state(call_backend_delete=True)
@@ -296,7 +289,7 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                         handle_api_error(r_prep, title="Redaction Preparation Failed")
         with b_clr:
             if st.button(
-                "Clear & Purge",
+                "Clear & Refresh",
                 key="redaction_clear_btn",
                 type="secondary",
                 width="stretch",
@@ -312,21 +305,15 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
             page_count = max(1, int(sess.get("page_count") or 1))
             cur_page = max(1, min(page_count, int(st.session_state.get("redaction_page") or 1)))
 
-            render_quality_and_structural_advisories(
-                ocr_quality_report=sess.get("ocr_quality_report"),
-                extraction_quality_flags=sess.get("extraction_quality_flags"),
-                manual_review_recommended=bool(unresolved),
-                expander_title="Technical OCR & Localization Details",
-            )
             for w in sess.get("warnings") or []:
-                render_error_box(title="Localization Advisory", message=str(w), tone="warning")
+                render_error_box(title="Redaction Notice", message=str(w), tone="warning")
 
             if unresolved:
-                with st.expander(f"Unresolved PII Detections ({len(unresolved)} item(s) require manual review)", expanded=True):
+                with st.expander(f"Unresolved Sensitive Items ({len(unresolved)} require manual review)", expanded=True):
                     for item in unresolved:
                         st.markdown(
-                            f"- **Page {item.get('page')}** • `{item.get('entity_category')}` ({item.get('detection_method')}) — "
-                            f"{escape_html(str(item.get('reason') or 'Draw a manual redaction box on preview.'))}"
+                            f"- **Page {item.get('page')}** • {escape_html(str(item.get('entity_category') or 'Sensitive Item'))} — "
+                            "Draw a manual redaction box on the page preview."
                         )
 
             st.markdown("#### 2. Review & Select Regions")
@@ -370,14 +357,8 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                 rev_ver = int(sess.get("review_version") or 1)
                 for idx_r, reg in enumerate(page_regions, start=1):
                     rid = str(reg["region_id"])
-                    tag = "M" if reg.get("source") == "manual" else "R"
-                    box = reg.get("bbox_norm") or [0, 0, 0, 0]
-                    conf_v = reg.get("confidence")
-                    conf_str = f"conf={float(conf_v):.2f}" if conf_v is not None else reg.get("detection_method", "")
-                    lbl = (
-                        f"{tag}{idx_r} [{reg.get('entity_category')}] • "
-                        f"({box[0]:.2f}, {box[1]:.2f} -> {box[2]:.2f}, {box[3]:.2f}) • {conf_str}"
-                    )
+                    prefix = "Manual" if reg.get("source") == "manual" else "Region"
+                    lbl = f"{prefix} {idx_r} — {reg.get('entity_category')}"
                     c_chk, c_del = st.columns([4.2, 1.0])
                     with c_chk:
                         checked = st.checkbox(
@@ -411,31 +392,6 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                         handle_api_error(r_upd, title="Failed to Update Regions")
             else:
                 st.caption(f"No localized regions on Page {cur_page}. Draw directly on the preview on the right to add one.")
-
-            with st.expander("Advanced Coordinate Entry", expanded=False):
-                st.caption("Alternative precise normalized entry in [0.00, 1.00] (x=left..right, y=top..bottom):")
-                mc1, mc2 = st.columns(2)
-                with mc1:
-                    m_cat = st.selectbox("Entity Category", options=list(_MANUAL_CATEGORY_OPTIONS), key="red_manual_cat")
-                    m_x0 = st.number_input("Left (x0)", min_value=0.0, max_value=0.99, value=0.10, step=0.02, format="%.3f", key="red_manual_x0")
-                    m_x1 = st.number_input("Right (x1)", min_value=0.01, max_value=1.0, value=0.55, step=0.02, format="%.3f", key="red_manual_x1")
-                with mc2:
-                    m_page = st.number_input("Page", min_value=1, max_value=page_count, value=cur_page, step=1, key="red_manual_page")
-                    m_y0 = st.number_input("Top (y0)", min_value=0.0, max_value=0.99, value=0.18, step=0.02, format="%.3f", key="red_manual_y0")
-                    m_y1 = st.number_input("Bottom (y1)", min_value=0.01, max_value=1.0, value=0.26, step=0.02, format="%.3f", key="red_manual_y1")
-                m_note = st.text_input("Optional note (Advanced)", placeholder="e.g. Missed handwritten ID or signature", key="red_manual_note")
-                if st.button("Add Manual Redaction Box", key="redaction_add_manual_btn", type="secondary", width="stretch"):
-                    _submit_manual_box(
-                        sess=sess,
-                        page=int(m_page),
-                        x0=float(m_x0),
-                        y0=float(m_y0),
-                        x1=float(m_x1),
-                        y1=float(m_y1),
-                        category=str(m_cat),
-                        note=m_note,
-                        clear_pending_draw=False,
-                    )
 
     with col_prev:
         st.markdown("#### 3. Page Previews, Drawing & Verification")
@@ -480,7 +436,7 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                     f"""
                     <div style="text-align:center;padding:0.42rem 0.6rem;border-radius:10px;
                     background:var(--ds-card-bg);border:1px solid var(--ds-border);font-size:0.84rem;font-weight:700;">
-                      Page {cur_page} of {page_count} • Review v{int(sess.get('review_version') or 1)}
+                      Page {cur_page} of {page_count}
                     </div>
                     """
                 ),
@@ -550,12 +506,10 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
         with st.container(border=True):
             if isinstance(raw_draft, dict):
                 st.markdown(
-                    f"**Proposed Manual Region (Page {cur_page}):** "
-                    f"`({float(raw_draft['x0']):.3f}, {float(raw_draft['y0']):.3f}) -> "
-                    f"({float(raw_draft['x1']):.3f}, {float(raw_draft['y1']):.3f})`"
+                    f"**Manual selection ready (Page {cur_page}).** Choose a category below and click **Add Selected Region**."
                 )
             else:
-                st.caption("No temporary box drawn on this page yet. Drag a rectangle on the Original Page preview above.")
+                st.caption("Drag a rectangle over any sensitive information on the Original Page preview above.")
 
             dc1, dc2 = st.columns([1.0, 1.35])
             with dc1:
@@ -623,49 +577,35 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                         st.session_state["redaction_feedback"] = (
                             "info",
                             "Manual Region Removed",
-                            f"Removed last manual region ({last_manual_id}) on Page {cur_page}.",
+                            f"Removed the last manual region on Page {cur_page}.",
                         )
                         st.rerun()
                     else:
                         handle_api_error(r_undo, title="Undo Manual Region Failed")
 
         st.markdown("#### 4. Confirm, Generate & Verify")
-        supported_fmts = list(sess.get("supported_export_formats") or ["auto"])
-        def_fmt = str(sess.get("default_export_format") or "pdf")
         sel_count = int((sess.get("summary") or {}).get("selected_regions_count", 0))
-
-        c_fmt, c_hash = st.columns([1.0, 1.3])
-        with c_fmt:
-            export_choice = st.selectbox(
-                f"Output Format (default resolves to .{def_fmt})",
-                options=supported_fmts,
-                key="redaction_export_fmt_select",
-            )
-        with c_hash:
-            st.caption(
-                f"Plan Binding: `{str(sess.get('plan_sha256') or '')[:16]}...` | "
-                f"Selected Regions: **{sel_count}**"
-            )
+        st.caption(f"Selected regions to permanently redact as PDF: **{sel_count}**")
 
         confirmed = st.checkbox(
             "I confirm permanent redaction of the selected regions after reviewing every page.",
             key="redaction_confirm_check",
         )
         if st.button(
-            "Confirm, Redact & Verify Protected Document",
+            "Confirm, Redact & Verify Protected PDF",
             key="redaction_generate_btn",
             type="primary",
             width="stretch",
             disabled=(not confirmed or sel_count == 0 or not pii_ready),
         ):
-            with st.spinner("Applying permanent redactions and running independent integrity verification..."):
+            with st.spinner("Applying permanent redactions and verifying protected PDF..."):
                 r_gen = api_client().generate_redacted_document(
                     auth_token=tok,
                     redaction_id=red_id,
                     confirmed=True,
                     expected_original_sha256=str(sess["original_sha256"]),
                     expected_plan_sha256=str(sess["plan_sha256"]),
-                    export_format=export_choice,
+                    export_format="pdf",
                 )
             if r_gen.ok:
                 st.session_state["redaction_generate_result"] = r_gen.data
@@ -698,7 +638,6 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
         dl_meta = st.session_state.get("redaction_download_meta")
         if isinstance(gen_res, dict) and gen_res.get("download_ready") and isinstance(dl_bytes, (bytes, bytearray)) and dl_meta:
             ver = gen_res.get("verification_report") or {}
-            checks = ver.get("checks") or {}
             st.markdown(
                 clean_html(
                     f"""
@@ -708,13 +647,9 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                         {status_badge_html("Verification Passed (Selected Regions)", tone="success", dot=True)}
                       </div>
                       <div style="font-size:0.80rem;color:var(--ds-text-secondary);line-height:1.5;">
-                        <strong>Mode:</strong> {escape_html(str(gen_res.get('export_mode', 'n/a')))} •
-                        <strong>Format:</strong> .{escape_html(str(gen_res.get('export_format', 'pdf')))} •
-                        <strong>Size:</strong> {len(dl_bytes):,} bytes •
-                        <strong>Latency:</strong> {gen_res.get('processing_time_ms', 0)} ms<br>
-                        <strong>Verified Checks:</strong> Metadata Scrubbed ({bool(checks.get('metadata_scrubbed'))}),
-                        Opaque Black Regions ({bool(checks.get('redacted_regions_opaque_black'))}),
-                        Text Cleared ({checks.get('redacted_regions_text_clear', 'n/a')})<br>
+                        <strong>Output Format:</strong> PDF •
+                        <strong>File Size:</strong> {len(dl_bytes):,} bytes<br>
+                        <strong>Checks Passed:</strong> Document metadata removed • Selected areas verified opaque and cleared<br>
                         <em>{escape_html(str(ver.get('guarantee_notice') or ''))}</em>
                       </div>
                     </div>

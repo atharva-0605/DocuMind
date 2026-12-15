@@ -820,8 +820,16 @@ def make_graph_nodes(
             rt.agent_state.warnings.extend(w for w in wf_resp.warnings if w not in rt.agent_state.warnings)
             final_st = "completed" if wf_resp.workflow_status == "completed" else "partial_success"
             rt.agent_state.status = final_st  # type: ignore[assignment]
+            new_executed = list(executed) + ["authorize_checkpoint_b"]
+            if rt.operation_outputs.get("summary_result") is not None:
+                new_executed.append("generate_summary")
             rt.active_execution_ms += (time.perf_counter() - t0) * 1000.0
-            return {**lg_state, "needs_human_approval": False, "status": final_st}
+            return {
+                **lg_state,
+                "executed_tools": new_executed,
+                "needs_human_approval": False,
+                "status": final_st,
+            }
 
         if pend.gate_type == "stage4_rag_qa":
             prep = rt.stage4_qa_preparation

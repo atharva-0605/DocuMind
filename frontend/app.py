@@ -72,6 +72,7 @@ def _sync_authenticated_session() -> None:
         if isinstance(prefs, dict):
             cur_prefs = dict(st.session_state.get("privacy_preferences") or {})
             cur_prefs.update(prefs)
+            cur_prefs["detection_profile"] = "hybrid_document_aware"
             st.session_state["privacy_preferences"] = cur_prefs
             if cur_prefs != st.session_state.get("_last_synced_server_prefs"):
                 st.session_state["_last_synced_server_prefs"] = dict(cur_prefs)

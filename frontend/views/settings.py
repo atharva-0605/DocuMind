@@ -79,11 +79,9 @@ def render_settings_view(snapshot: BackendReadinessSnapshot) -> None:
         st.markdown("#### Profile &amp; Privacy Preferences")
         prefs = st.session_state["privacy_preferences"]
         mode_opts = [m[0] for m in MASKING_MODES]
+        mode_labels = {m[0]: m[1] for m in MASKING_MODES}
         cur_mode = prefs.get("default_masking_mode", "entity_replacement")
         mode_idx = mode_opts.index(cur_mode) if cur_mode in mode_opts else 0
-        prof_opts = ["hybrid_document_aware", "hybrid_default", "neural_fallback"]
-        cur_prof = prefs.get("detection_profile", "hybrid_document_aware")
-        prof_idx = prof_opts.index(cur_prof) if cur_prof in prof_opts else 0
 
         with st.form("settings_profile_prefs_form"):
             edit_name = st.text_input(
@@ -95,27 +93,23 @@ def render_settings_view(snapshot: BackendReadinessSnapshot) -> None:
                 "Preferred Masking Mode",
                 options=mode_opts,
                 index=mode_idx,
-            )
-            profile_val = st.selectbox(
-                "Preferred Hybrid PII Profile",
-                options=prof_opts,
-                index=prof_idx,
+                format_func=lambda k: mode_labels.get(k, k),
             )
             indian_val = st.checkbox(
-                "Enable Indian PII Rules (AADHAAR, PAN, UPI_ID)",
+                "Enable Indian ID & Payment Rules (Aadhaar, PAN, UPI ID)",
                 value=bool(prefs.get("include_indian_pii", True)),
             )
             hitl_val = st.checkbox(
-                "Always Require Human SHA-256 Approval Before External AI Calls",
+                "Always Require Human Approval Before External AI Calls",
                 value=True,
                 disabled=True,
-                help="Mandatory safety policy enforced server-side across Stages 3–5.",
+                help="Mandatory privacy safety policy enforced on the server before sending any content to external AI.",
             )
             if st.form_submit_button("Save Profile & Preferences", type="primary", width="stretch"):
                 clean_name = " ".join(edit_name.split())
                 new_prefs = {
                     "default_masking_mode": mode_val,
-                    "detection_profile": profile_val,
+                    "detection_profile": "hybrid_document_aware",
                     "include_indian_pii": indian_val,
                     "always_require_human_approval": hitl_val,
                 }
@@ -191,13 +185,13 @@ def render_settings_view(snapshot: BackendReadinessSnapshot) -> None:
                     )
 
     with col_right:
-        st.markdown("#### AI Service Availability")
+        st.markdown("#### Service Availability")
         for svc_key, svc_title in (
-            ("classification", "Stage 1 Classical ML Classifier"),
-            ("pii", "Stage 2 DistilBERT + Hybrid PII"),
-            ("genai", "Stage 3 GenAI Extraction & Summary"),
-            ("rag", "Stage 4 PostgreSQL + pgvector RAG"),
-            ("agents", "Stage 5 LangGraph + Google ADK"),
+            ("classification", "Document Classification"),
+            ("pii", "Privacy & Redaction"),
+            ("genai", "Gemini Document Analysis"),
+            ("rag", "Document Library & Search"),
+            ("agents", "AI Agent Workflows"),
         ):
             d = snapshot.services.get(svc_key)
             summary = d.summary if d else "Unchecked"

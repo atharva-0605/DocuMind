@@ -582,8 +582,32 @@ def _tool_prepare_document_analysis(
             state.trusted_scope.manual_category_override or wf_resp.selected_document_type
         )
 
+    mask_res = getattr(internal_state, "pii_masking_result", None)
     state.privacy_review_status.pii_inspected = True
     state.privacy_review_status.pii_masked = True
+    if mask_res is not None:
+        state.privacy_review_status.total_entities_detected = max(
+            state.privacy_review_status.total_entities_detected,
+            int(getattr(mask_res, "total_detected_entities", 0)),
+        )
+        state.privacy_review_status.total_entities_masked = max(
+            state.privacy_review_status.total_entities_masked,
+            int(getattr(mask_res, "total_masked_entities", 0)),
+            int(getattr(prep_ext, "stage2_masked_count", 0)),
+        )
+        state.privacy_review_status.uncertain_detections = max(
+            state.privacy_review_status.uncertain_detections,
+            int(getattr(mask_res, "uncertain_detections", 0)),
+        )
+        state.privacy_review_status.review_required = bool(
+            state.privacy_review_status.review_required
+            or getattr(mask_res, "review_required", False)
+        )
+    else:
+        state.privacy_review_status.total_entities_masked = max(
+            state.privacy_review_status.total_entities_masked,
+            int(getattr(prep_ext, "stage2_masked_count", 0)),
+        )
     state.privacy_review_status.external_payload_prepared = True
     state.privacy_review_status.external_payload_sha256 = prep_ext.payload_sha256
     state.privacy_review_status.human_approval_granted = False

@@ -11,7 +11,6 @@ from frontend.components import (
     render_empty_state,
     render_error_box,
     render_page_header,
-    render_quality_and_structural_advisories,
     render_upload_area,
     status_badge_html,
 )
@@ -50,14 +49,14 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
     cls_ready = bool(cls_diag and cls_diag.reachable and cls_diag.status_code == 200)
     render_page_header(
         PAGE_MAP["classification"],
-        right_badge_label="Stage 1 Ready" if cls_ready else "Classifier Unavailable",
+        right_badge_label="Classifier Ready" if cls_ready else "Classifier Unavailable",
         right_badge_tone="success" if cls_ready else "warning",
     )
 
     if not cls_ready:
         render_error_box(
-            title="Stage 1 Classifier Unavailable",
-            message="The FastAPI /api/v1/ready endpoint is not reporting ready. Verify backend startup before classifying.",
+            title="Document Classifier Unavailable",
+            message="The document classification service is not reporting ready. Verify backend startup before classifying.",
             tone="warning",
         )
 
@@ -68,11 +67,11 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
               <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.6rem;">
                 <div style="display:flex;align-items:center;gap:0.5rem;font-weight:700;font-size:0.88rem;">
                   {lucide_icon("file-check", size=17, color="#6366F1")}
-                  <span>Supported Categories &amp; Rejection Policy</span>
+                  <span>Supported Categories</span>
                 </div>
                 <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
                   {"".join(status_badge_html(c, tone="primary") for c in SUPPORTED_DOCUMENT_CLASSES)}
-                  {status_badge_html("Unknown (Rejected)", tone="warning")}
+                  {status_badge_html("Unknown (Uncertain)", tone="warning")}
                 </div>
               </div>
             </div>
@@ -92,7 +91,7 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
         with tab_file:
             uploaded_file = render_upload_area(
                 key="cls_upload_file",
-                label="Upload PDF, PNG, JPG, JPEG, or TIFF for Stage 1 V2 classification",
+                label="Upload PDF, PNG, JPG, JPEG, or TIFF for document classification",
             )
             if st.button(
                 "Classify Uploaded Document",
@@ -105,7 +104,7 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
                 if up_err:
                     render_error_box(title="Upload Limit Validation", message=up_err, tone="error")
                 else:
-                    with st.spinner("Extracting text cleanly and running Stage 1 V2 classifier..."):
+                    with st.spinner("Extracting text and classifying document..."):
                         res = api_client().classify_file(
                             auth_token=require_token(),
                             filename=uploaded_file.name,
@@ -162,7 +161,7 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
                     "Document Text Payload",
                     height=165,
                     max_chars=100_000,
-                    placeholder="Paste raw document text to classify via POST /api/v1/classify/text...",
+                    placeholder="Paste document text here to classify its category...",
                     key="cls_raw_text_input",
                 )
                 run_text_clicked = st.form_submit_button(
@@ -179,7 +178,7 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
                         tone="warning",
                     )
                 else:
-                    with st.spinner("Normalizing text and running Stage 1 V2 classifier..."):
+                    with st.spinner("Analyzing text and classifying document..."):
                         res = api_client().classify_text(
                             auth_token=require_token(),
                             text=raw_text_val,
@@ -256,14 +255,12 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
                         {status_badge_html(rev_status or ("Accepted" if accepted else "Unknown Rejected"), tone=tone, dot=True)}
                       </div>
                       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0.55rem;font-size:0.82rem;margin-bottom:0.65rem;">
-                        <div><strong>Candidate Class:</strong> {escape_html(str(cand or "None"))}</div>
-                        <div><strong>Estimated Score:</strong> {escape_html(conf_str)}</div>
+                        <div><strong>Candidate Category:</strong> {escape_html(str(cand or "None"))}</div>
+                        <div><strong>Confidence Score:</strong> {escape_html(conf_str)}</div>
                         <div><strong>Probability Margin:</strong> {escape_html(margin_str)}</div>
-                        <div><strong>Extraction:</strong> {escape_html(str(single.get("extraction_method", "n/a")))} ({escape_html(pages_str)})</div>
-                        <div><strong>Model Version:</strong> {escape_html(str(single.get("model_version", "v2")))}</div>
-                        <div><strong>Latency:</strong> {escape_html(str(single.get("processing_time_ms", 0)))} ms</div>
+                        <div><strong>Source Input:</strong> {escape_html(str(pages_str))}</div>
                       </div>
-                      {f"<div style='font-size:0.80rem;color:#B45309;margin-top:0.35rem;'><strong>Rejection / Review Reasons:</strong> {escape_html(', '.join(reasons))}</div>" if reasons else ""}
+                      {f"<div style='font-size:0.80rem;color:#B45309;margin-top:0.35rem;'><strong>Review Notes:</strong> {escape_html(', '.join(str(r).replace('_', ' ') for r in reasons))}</div>" if reasons else ""}
                       {f"<div style='margin-top:0.5rem;'>{status_badge_html(f'User Override Selected: {user_ovr}', tone='accent')}</div>" if user_ovr else ""}
                     </div>
                     """
@@ -273,33 +270,35 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
 
             if not accepted:
                 render_error_box(
-                    title="Unknown / Unsupported Document Rejected",
+                    title="Uncertain / Unsupported Document (Unknown)",
                     message=(
-                        "Stage 1 rejected forced categorization cleanly because confidence, margin, or training domain "
-                        "similarity fell below safety thresholds. Select a manual category override on the left if needed."
+                        "The classifier flagged this document as Unknown because confidence, probability margin, "
+                        "or similarity fell below acceptance thresholds. You can select a manual category on the left if needed."
                     ),
                     tone="warning",
                 )
             elif manual_rev:
                 render_error_box(
                     title="Manual Review Recommended",
-                    message="Model suggested a category, but borderline margin or familiarity signals require human verification.",
+                    message="Model suggested a category, but borderline scores or layout cues require human confirmation.",
                     tone="warning",
                 )
 
-            render_quality_and_structural_advisories(
-                ocr_quality_report=single.get("ocr_quality_report"),
-                extraction_quality_flags=single.get("extraction_quality_flags"),
-                structural_conflict_detected=bool(single.get("structural_conflict_detected")),
-                conflicting_evidence=single.get("conflicting_evidence"),
-                structural_advisory_note=single.get("structural_advisory_note"),
-                structural_assessment=single.get("structural_assessment"),
-                manual_review_recommended=manual_rev,
-                expander_title="Technical Quality & Classification Details",
-            )
+            ocr_rep = single.get("ocr_quality_report") or {}
+            if single.get("structural_conflict_detected") and single.get("structural_advisory_note"):
+                render_error_box(
+                    title="Conflicting Document Structure Notice",
+                    message=str(single["structural_advisory_note"]),
+                    tone="warning",
+                )
+            elif isinstance(ocr_rep, dict) and ocr_rep.get("potentially_unreliable_ocr"):
+                render_error_box(
+                    title="Low Scan Quality Warning",
+                    message="Text extraction confidence was low on this scan. Inspect results carefully or upload a clearer image.",
+                    tone="warning",
+                )
 
-            st.caption(str(single.get("confidence_disclaimer") or ""))
-            st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
+            st.markdown("<div style='height:0.4rem;'></div>", unsafe_allow_html=True)
             st.markdown("#### Classifier Diagnostic Metrics")
             bars = _build_real_score_bars(single)
             if bars:
@@ -307,19 +306,27 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
             else:
                 render_empty_state(
                     title="No Class Scores Returned",
-                    description="Rejected Unknown outcomes omit candidate probability scores to avoid false certainty.",
+                    description="Uncertain Unknown outcomes omit candidate probability bars to avoid false certainty.",
                     icon="info",
-                    badge="Rejected Outcome",
+                    badge="Uncertain Outcome",
                 )
+            st.caption(
+                "Confidence scores are relative model indicators, not guaranteed accuracy. "
+                "Unfamiliar layouts or categories such as Letters may require manual verification."
+            )
         else:
             render_empty_state(
                 title="No Classification Run Executed",
-                description="Upload a file or submit raw text to view real Stage 1 V2 predictions, scores, and Unknown checks.",
+                description="Upload a file or submit raw text to view document category predictions and diagnostic scores.",
                 icon="file-check",
-                badge="Awaiting Backend Execution",
+                badge="Ready to Classify",
             )
             st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
             render_confidence_probability_chart(None)
+            st.caption(
+                "Confidence scores are relative model indicators, not guaranteed accuracy. "
+                "Uncertain or unfamiliar documents are flagged as Unknown for manual review."
+            )
 
         if batch:
             st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
@@ -363,6 +370,3 @@ def render_classification_view(snapshot: BackendReadinessSnapshot) -> None:
                         message=str(item.get("error_message") or "Processing failed."),
                         tone="error",
                     )
-
-        model_ver = escape_html((snapshot.model_info or {}).get("active_model_version", "v2"))
-        st.caption(f"Active Stage 1 classifier metadata: {model_ver}. Model confidence is an estimated baseline score, not guaranteed accuracy.")

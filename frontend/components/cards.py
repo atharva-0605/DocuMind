@@ -474,8 +474,224 @@ def render_key_value_grid(
                     st.markdown(f"- **{escape_html(fname)}:** `{escape_html(quote)}`")
 
 
+_EXTRACTION_META_KEYS: frozenset[str] = frozenset(
+    {
+        "document_type",
+        "extraction_status",
+        "extracted_fields",
+        "missing_fields",
+        "masked_fields",
+        "ambiguous_fields",
+        "supporting_evidence",
+        "model_version",
+        "classification_source",
+        "authorization_sha256",
+        "processing_time_ms",
+        "warnings",
+        "blocker_reason",
+        "raw_payload",
+        "error",
+    }
+)
+
+_CATEGORY_EXTRACTION_LAYOUTS: dict[str, dict[str, Any]] = {
+    "Invoice": {
+        "groups": (
+            ("Invoice Overview", ("vendor_name", "recipient_name", "invoice_number", "invoice_date", "due_date", "payment_terms", "currency")),
+            ("Financial Summary", ("subtotal", "tax_amount", "discount_amount", "total_amount")),
+            ("Notes", ("notes",)),
+        ),
+        "tables": (("line_items", "Line Items"),),
+    },
+    "Receipt": {
+        "groups": (
+            ("Merchant & Transaction", ("merchant_name", "receipt_number", "transaction_date", "transaction_time", "payment_method", "currency")),
+            ("Amounts", ("subtotal", "tax_amount", "total_amount", "amount_paid")),
+            ("Notes", ("notes",)),
+        ),
+        "tables": (("items_or_fees", "Items & Fees"),),
+    },
+    "Resume": {
+        "groups": (
+            ("Candidate Overview", ("candidate_name_placeholder", "contact_placeholders", "professional_summary")),
+            ("Skills & Credentials", ("technical_skills", "certifications", "achievements")),
+        ),
+        "tables": (
+            ("work_experience", "Work Experience"),
+            ("education", "Education"),
+            ("projects", "Projects"),
+        ),
+    },
+    "Letter": {
+        "groups": (
+            ("Letter Details", ("sender", "recipient", "date", "subject", "letter_purpose")),
+            ("Summary & Next Steps", ("summary", "key_points", "requested_actions", "mentioned_deadlines")),
+        ),
+        "tables": (),
+    },
+    "Form": {
+        "groups": (
+            ("Form Overview", ("form_title", "form_purpose", "issuing_organization", "sections", "submission_instructions")),
+            ("Field Summary", ("field_labels", "required_missing_fields")),
+        ),
+        "tables": (("fields", "Extracted Form Fields"),),
+    },
+}
+
+
+def _render_compact_table(title: str, rows_raw: Sequence[Any]) -> None:
+    """Render a list of structured item dictionaries as a clean dataframe table."""
+    dict_rows = [dict(r) for r in rows_raw if isinstance(r, Mapping)]
+    if not dict_rows:
+        return
+    clean_rows: list[dict[str, Any]] = []
+    for row in dict_rows:
+        formatted_row: dict[str, Any] = {}
+        for col, val in row.items():
+            col_label = str(col).replace("_", " ").strip().title()
+            if isinstance(val, bool):
+                formatted_row[col_label] = "Yes" if val else "No"
+            elif isinstance(val, (list, dict)):
+                formatted_row[col_label] = _format_field_value(val)
+            elif val is None or val == "":
+                formatted_row[col_label] = "—"
+            else:
+                formatted_row[col_label] = val
+        clean_rows.append(formatted_row)
+
+    st.markdown(
+        f'<div style="font-size:0.86rem;font-weight:700;color:var(--ds-text-primary);margin:0.55rem 0 0.3rem;">'
+        f"{escape_html(title)} ({len(clean_rows)})"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    st.dataframe(clean_rows, width="stretch", hide_index=True)
+
+
+def render_structured_extraction_panel(
+    extraction: Mapping[str, Any] | None,
+    *,
+    document_category: str | None = None,
+) -> None:
+    """Render category-aware structured extraction cards, line-item tables, and source evidence."""
+    if not extraction:
+        return
+
+    fields_map = extraction.get("extracted_fields")
+    if isinstance(fields_map, Mapping):
+        fields = dict(fields_map)
+    else:
+        fields = {
+            str(k): v
+            for k, v in extraction.items()
+            if str(k) not in _EXTRACTION_META_KEYS
+        }
+
+    ext_status = str(extraction.get("extraction_status") or "").strip().lower()
+    cat = str(document_category or extraction.get("document_type") or "").strip()
+
+    if not fields:
+        blocker = str(
+            extraction.get("blocker_reason")
+            or extraction.get("error")
+            or "No structured details could be extracted from this document."
+        )
+        render_error_box(
+            title="Structured Extraction Unavailable",
+            message=blocker,
+            tone="warning" if ext_status in {"unavailable", "partial", "skipped"} else "info",
+        )
+        return
+
+    badge_txt = cat if cat else None
+    render_section_heading(
+        "Extracted Information",
+        icon="sparkles",
+        badge=badge_txt,
+        badge_tone="primary",
+    )
+
+    layout = _CATEGORY_EXTRACTION_LAYOUTS.get(cat, {"groups": (), "tables": ()})
+    consumed_keys: set[str] = {"supporting_evidence"}
+
+    for group_title, keys in layout.get("groups", ()):
+        group_data = {k: fields[k] for k in keys if k in fields}
+        consumed_keys.update(group_data.keys())
+        non_empty = {
+            k: v
+            for k, v in group_data.items()
+            if not (isinstance(v, list) and v and all(isinstance(x, Mapping) for x in v))
+        }
+        if non_empty:
+            render_key_value_grid(
+                title=group_title,
+                data=non_empty,
+                icon="file-text",
+                skip_keys=("supporting_evidence",),
+            )
+
+    for table_key, table_title in layout.get("tables", ()):
+        if table_key in fields:
+            consumed_keys.add(table_key)
+            val = fields.get(table_key)
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and val:
+                _render_compact_table(table_title, val)
+
+    # Render any unmapped remaining fields dynamically so no real extracted data is dropped.
+    remaining_kv: dict[str, Any] = {}
+    remaining_tables: list[tuple[str, Sequence[Any]]] = []
+    for k, v in fields.items():
+        if k in consumed_keys:
+            continue
+        if isinstance(v, list) and v and any(isinstance(item, Mapping) for item in v):
+            remaining_tables.append((str(k).replace("_", " ").strip().title(), v))
+        else:
+            remaining_kv[k] = v
+
+    if remaining_kv:
+        render_key_value_grid(
+            title="Extracted Details" if not layout.get("groups") else "Additional Details",
+            data=remaining_kv,
+            icon="file-text",
+            skip_keys=("supporting_evidence",),
+        )
+    for t_title, t_rows in remaining_tables:
+        _render_compact_table(t_title, t_rows)
+
+    masked_fields = [str(f).replace("_", " ").title() for f in (extraction.get("masked_fields") or []) if str(f).strip()]
+    missing_fields = [str(f).replace("_", " ").title() for f in (extraction.get("missing_fields") or []) if str(f).strip()]
+    ambiguous_fields = [str(f).replace("_", " ").title() for f in (extraction.get("ambiguous_fields") or []) if str(f).strip()]
+
+    if masked_fields or missing_fields or ambiguous_fields:
+        flags_data: dict[str, str] = {}
+        if masked_fields:
+            flags_data["Masked for Privacy"] = ", ".join(masked_fields)
+        if missing_fields:
+            flags_data["Not Found in Document"] = ", ".join(missing_fields)
+        if ambiguous_fields:
+            flags_data["Needs Manual Review"] = ", ".join(ambiguous_fields)
+        render_key_value_grid(
+            title="Field Status & Review Notes",
+            data=flags_data,
+            icon="shield-check",
+            badge="Review Recommended" if (missing_fields or ambiguous_fields) else "Privacy Protected",
+            badge_tone="warning" if (missing_fields or ambiguous_fields) else "success",
+        )
+
+    evidence = extraction.get("supporting_evidence")
+    if not evidence and isinstance(fields.get("supporting_evidence"), Sequence):
+        evidence = fields.get("supporting_evidence")
+    if isinstance(evidence, Sequence) and not isinstance(evidence, (str, bytes)) and evidence:
+        with st.expander(f"View Source Evidence ({len(evidence)})", expanded=False):
+            for ev in evidence:
+                if isinstance(ev, Mapping):
+                    fname = str(ev.get("field_name") or "Field").replace("_", " ").title()
+                    quote = str(ev.get("evidence_quote") or "")
+                    st.markdown(f"- **{escape_html(fname)}:** `{escape_html(quote)}`")
+
+
 def render_validation_results_panel(validation: Mapping[str, Any] | None) -> None:
-    """Display deterministic validation results grouped clearly into Passed, Warnings/Not Checkable, and Failed."""
+    """Display document consistency checks cleanly into counts, findings, and non-authenticity note."""
     if not validation:
         return
 
@@ -484,6 +700,19 @@ def render_validation_results_panel(validation: Mapping[str, Any] | None) -> Non
         or validation.get("status")
         or "unknown"
     )
+    overall_label_map = {
+        "consistent": "Consistent",
+        "passed": "Consistent",
+        "valid": "Consistent",
+        "incomplete": "Partially Checked",
+        "partial": "Partially Checked",
+        "warning": "Needs Review",
+        "needs_review": "Needs Review",
+        "inconsistent": "Issues Found",
+        "failed": "Issues Found",
+        "error": "Issues Found",
+        "unsupported": "Not Supported",
+    }
     overall_tone = {
         "consistent": "success",
         "passed": "success",
@@ -491,23 +720,40 @@ def render_validation_results_panel(validation: Mapping[str, Any] | None) -> Non
         "warning": "warning",
         "needs_review": "warning",
         "partial": "warning",
+        "incomplete": "warning",
+        "unsupported": "neutral",
         "inconsistent": "error",
         "failed": "error",
         "error": "error",
     }.get(overall.lower(), "neutral")
+    overall_label = overall_label_map.get(overall.lower(), overall.replace("_", " ").title())
 
     passed_items: list[tuple[str, str]] = []
     warning_items: list[tuple[str, str]] = []
     failed_items: list[tuple[str, str]] = []
 
-    checks = validation.get("checks")
+    checks = validation.get("validation_checks")
+    if checks is None:
+        checks = validation.get("checks")
+
     if isinstance(checks, Sequence) and not isinstance(checks, (str, bytes)):
         for idx, ch in enumerate(checks, start=1):
             if not isinstance(ch, Mapping):
                 continue
-            cname = str(ch.get("check_name") or ch.get("rule_name") or ch.get("name") or f"Check {idx}")
+            cname = str(
+                ch.get("check_name")
+                or ch.get("rule_name")
+                or ch.get("name")
+                or ch.get("field")
+                or f"Check {idx}"
+            )
             cst = str(ch.get("status") or ch.get("result") or "unknown").lower()
-            detail = str(ch.get("detail") or ch.get("message") or ch.get("reason") or cst.replace("_", " ").title())
+            detail = str(
+                ch.get("message")
+                or ch.get("detail")
+                or ch.get("reason")
+                or cst.replace("_", " ").title()
+            )
             entry = (cname.replace("_", " ").title(), detail)
             if cst in {"passed", "pass", "ok", "valid", "consistent", "true"}:
                 passed_items.append(entry)
@@ -541,13 +787,49 @@ def render_validation_results_panel(validation: Mapping[str, Any] | None) -> Non
         seq = validation.get(key_name)
         if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
             for item in seq:
-                bucket.append((key_name.replace("_", " ").title(), str(item)))
+                text_item = str(item).strip()
+                if text_item and all(text_item != existing_msg for _, existing_msg in bucket):
+                    bucket.append((key_name.replace("_", " ").title(), text_item))
+
+    passed_count = validation.get("checks_passed")
+    failed_count = validation.get("checks_failed")
+    uncheckable_count = validation.get("checks_not_checkable")
+    warning_count = validation.get("checks_warning")
+
+    n_passed = int(passed_count) if passed_count is not None else len(passed_items)
+    n_failed = int(failed_count) if failed_count is not None else len(failed_items)
+    if uncheckable_count is not None or warning_count is not None:
+        n_other = int(uncheckable_count or 0) + int(warning_count or 0)
+    else:
+        n_other = len(warning_items)
 
     render_section_heading(
-        "Deterministic Validation Checks",
+        "Document Validation",
         icon="check-circle",
-        badge=f"Status: {overall.replace('_', ' ').title()}",
+        badge=overall_label,
         badge_tone=overall_tone,
+    )
+
+    st.markdown(
+        clean_html(
+            f"""
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0.65rem;margin-bottom:0.75rem;">
+              <div class="ds-kv-item" style="text-align:center;padding:0.55rem 0.65rem;">
+                <div class="ds-kv-label">Passed</div>
+                <div class="ds-kv-val" style="color:#059669;font-size:1.15rem;font-weight:800;">{n_passed}</div>
+              </div>
+              <div class="ds-kv-item" style="text-align:center;padding:0.55rem 0.65rem;">
+                <div class="ds-kv-label">Failed</div>
+                <div class="ds-kv-val" style="color:#DC2626;font-size:1.15rem;font-weight:800;">{n_failed}</div>
+              </div>
+              <div class="ds-kv-item" style="text-align:center;padding:0.55rem 0.65rem;">
+                <div class="ds-kv-label">Uncheckable / Warnings</div>
+                <div class="ds-kv-val" style="color:#D97706;font-size:1.15rem;font-weight:800;">{n_other}</div>
+              </div>
+            </div>
+            """
+        ),
+        unsafe_allow_html=True,
     )
 
     def _render_group(title: str, rows: list[tuple[str, str]], icon: str, color: str, badge_tone: str) -> None:
@@ -564,7 +846,7 @@ def render_validation_results_panel(validation: Mapping[str, Any] | None) -> Non
             clean_html(
                 f"""
                 <div class="ds-val-group">
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5rem;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.45rem;">
                     <span style="font-weight:700;font-size:0.86rem;">{escape_html(title)}</span>
                     {status_badge_html(str(len(rows)), tone=badge_tone)}
                   </div>
@@ -575,18 +857,31 @@ def render_validation_results_panel(validation: Mapping[str, Any] | None) -> Non
             unsafe_allow_html=True,
         )
 
-    _render_group("Passed Checks", passed_items, "check-circle", "#059669", "success")
-    _render_group("Warnings / Not Checkable", warning_items, "alert-triangle", "#D97706", "warning")
     _render_group("Failed Checks", failed_items, "x-circle", "#DC2626", "error")
+    _render_group("Could Not Verify / Warnings", warning_items, "alert-triangle", "#D97706", "warning")
+    _render_group("Passed Checks", passed_items, "check-circle", "#059669", "success")
 
-    if not passed_items and not warning_items and not failed_items:
+    missing_fields = [str(f).replace("_", " ").title() for f in (validation.get("missing_fields") or []) if str(f).strip()]
+    ambiguous_fields = [str(f).replace("_", " ").title() for f in (validation.get("ambiguous_fields") or []) if str(f).strip()]
+    if missing_fields or ambiguous_fields:
+        missing_info: dict[str, str] = {}
+        if missing_fields:
+            missing_info["Missing Information"] = ", ".join(missing_fields)
+        if ambiguous_fields:
+            missing_info["Unclear Values"] = ", ".join(ambiguous_fields)
         render_key_value_grid(
-            title="Validation Summary",
-            data=validation,
-            icon="check-circle",
-            badge=overall.replace("_", " ").title(),
-            badge_tone=overall_tone,
+            title="Additional Review Notes",
+            data=missing_info,
+            icon="alert-triangle",
+            badge="Manual Check Recommended",
+            badge_tone="warning",
         )
+
+    disclaimer = str(
+        validation.get("non_authenticity_disclaimer")
+        or "These validation checks verify internal numbers, dates, and consistency only. They do not verify document authenticity."
+    )
+    st.caption(disclaimer)
 
 
 def render_summary_showcase_card(summary_doc: Mapping[str, Any]) -> None:

@@ -601,14 +601,39 @@ def test_privacy_frontend_end_to_end_doc_redaction_and_clear(
     at = AppTest.from_function(_privacy_ui_runner, default_timeout=20)
     at.run()
     assert not at.exception
-    # Add a manual box via Advanced Coordinate Entry
-    at.button(key="redaction_add_manual_btn").click().run()
+    # Removed Phase 1 controls must not exist
+    assert not any(sb.key in {"redaction_profile_select", "redaction_export_fmt_select"} for sb in at.selectbox)
+    assert not any(btn.key == "redaction_add_manual_btn" for btn in at.button)
+
+    # Add a manual box via mouse drag-to-select draw flow
+    rid_live = prep.data["redaction_id"]
+    at.session_state["redaction_pending_draw"] = {
+        "redaction_id": rid_live,
+        "page": 1,
+        "box_seq": 1000.0,
+        "x0": 0.10,
+        "y0": 0.18,
+        "x1": 0.55,
+        "y1": 0.26,
+    }
+    at.run()
+    at.button(key="redaction_add_drawn_btn").click().run()
     assert not at.exception
     updated_sess = at.session_state["redaction_session"]
     assert updated_sess["summary"]["manual_regions_count"] == 1
 
     # Submitting the exact same manual box again must reject cleanly without duplicating
-    at.button(key="redaction_add_manual_btn").click().run()
+    at.session_state["redaction_pending_draw"] = {
+        "redaction_id": rid_live,
+        "page": 1,
+        "box_seq": 1000.5,
+        "x0": 0.10,
+        "y0": 0.18,
+        "x1": 0.55,
+        "y1": 0.26,
+    }
+    at.run()
+    at.button(key="redaction_add_drawn_btn").click().run()
     assert not at.exception
     assert at.session_state["redaction_session"]["summary"]["manual_regions_count"] == 1
     assert any("already exists" in m.value.lower() for m in at.markdown)
@@ -689,9 +714,11 @@ def test_privacy_frontend_end_to_end_doc_redaction_and_clear(
     assert at.session_state["redaction_download_bytes"] is None
     assert at.session_state["redaction_confirm_check"] is False
 
-    # Clear & Purge resets UI state, pending draw, and wipes backend session
+    # Clear & Refresh resets UI state, pending draw, and wipes backend session
+    clear_btn = at.button(key="redaction_clear_btn")
+    assert clear_btn.label == "Clear & Refresh"
     rid_to_check = updated_sess["redaction_id"]
-    at.button(key="redaction_clear_btn").click().run()
+    clear_btn.click().run()
     assert not at.exception
     assert at.session_state["redaction_session"] is None
     assert at.session_state["redaction_pending_draw"] is None

@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import streamlit as st
 
 from frontend.components import (
-    render_consolidated_notices,
     render_empty_state,
     render_entity_breakdown_pills,
     render_error_box,
     render_page_header,
     render_pii_breakdown_chart,
-    render_quality_and_structural_advisories,
     render_upload_area,
     status_badge_html,
 )
@@ -37,22 +37,46 @@ from frontend.views.privacy_redaction import (
 )
 
 
+_REVIEW_REASON_MESSAGES: dict[str, str] = {
+    "uncertain_or_low_confidence_detections": "Some detected items had low confidence and should be checked manually.",
+    "neural_only_fallback_mode": "Rule-based checks were skipped; please review sensitive details manually.",
+    "partial_masking_not_anonymization": "Partial masking hides parts of each value and does not fully anonymize data.",
+    "stage1_classification_manual_review": "The document type was uncertain and may need manual verification.",
+    "ambiguous_person_near_fee_context_retained": "A possible person name appeared near payment text; please review before sharing.",
+    "unresolved_person_field": "A name field was found, but the name value could not be confirmed automatically.",
+    "unresolved_id_number_field": "An ID number label was found, but the number could not be confirmed automatically.",
+}
+
+
+def _format_pii_review_reason(raw_reason: str) -> str:
+    """Translate backend PII review codes into plain, user-friendly guidance."""
+    cleaned = str(raw_reason or "").strip()
+    if cleaned in _REVIEW_REASON_MESSAGES:
+        return _REVIEW_REASON_MESSAGES[cleaned]
+    if cleaned.startswith("suppressed_"):
+        return ""
+    return cleaned.replace("_", " ").capitalize() + "." if cleaned else ""
+
+
 def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
-    """Render Stage 2 Text Privacy Protection and Local PDF/Image Permanent Redaction."""
+    """Render Text Privacy Protection and Local PDF/Image Permanent Redaction."""
     pii_diag = snapshot.services.get("pii")
     pii_ready = bool(pii_diag and pii_diag.reachable and pii_diag.status_code == 200)
     render_page_header(
         PAGE_MAP["privacy"],
-        right_badge_label="Stage 2 PII Ready" if pii_ready else "PII Service Unavailable",
+        right_badge_label="Privacy Service Ready" if pii_ready else "Privacy Service Unavailable",
         right_badge_tone="success" if pii_ready else "warning",
     )
 
+    seg_kwargs: dict[str, Any] = {}
+    if "privacy_mode_selector" not in st.session_state:
+        seg_kwargs["default"] = "Text Privacy Protection"
     mode_view = (
         st.segmented_control(
             "Privacy Protection Mode",
             options=["Text Privacy Protection", "Document Redaction (PDF & Image)"],
-            default="Text Privacy Protection",
             key="privacy_mode_selector",
+            **seg_kwargs,
         )
         or "Text Privacy Protection"
     )
@@ -62,14 +86,9 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
         render_document_redaction_workspace(snapshot, pii_ready)
         return
 
-    render_error_box(
-        title="Important Distinction: Character-Level Text Masking vs. Permanent PDF Redaction",
-        message=(
-            "Text Privacy Protection performs character-level text masking on extracted strings without altering "
-            "source files. Switch to Document Redaction (PDF & Image) above for permanent black-box PDF/image scrubbing."
-        ),
-        tone="warning",
-        icon="alert-triangle",
+    st.caption(
+        "Text Privacy Protection masks extracted text only without editing source files. "
+        "Switch to Document Redaction (PDF & Image) above to permanently redact files."
     )
 
     col_left, col_right = st.columns([1.0, 1.05], gap="large")
@@ -94,44 +113,35 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
             upload_nonce = int(st.session_state.get("privacy_upload_nonce", 0))
             uploaded = render_upload_area(
                 key=f"privacy_upload_file_{upload_nonce}",
-                label="Upload PDF/Image for extraction + Stage 2 PII masking (/documents/process)",
+                label="Upload PDF, PNG, JPG, JPEG, or TIFF to extract and mask sensitive information",
             )
 
         mode_options = [m[0] for m in MASKING_MODES]
         mode_labels = {m[0]: m[1] for m in MASKING_MODES}
         mode_descs = {m[0]: m[2] for m in MASKING_MODES}
         selected_mode = st.selectbox(
-            "Masking Mode",
+            "Masking Method",
             options=mode_options,
-            format_func=lambda k: f"{mode_labels[k]} ({k})",
+            format_func=lambda k: mode_labels[k],
             key="privacy_mask_mode",
         )
         st.caption(mode_descs[selected_mode])
 
-        with st.expander("Entity Categories & Detector Profile", expanded=False):
+        with st.expander("Entity Categories", expanded=False):
             prefs = st.session_state.get("privacy_preferences") or {}
-            prof_opts = ["hybrid_document_aware", "hybrid_default", "neural_fallback"]
-            default_prof = str(prefs.get("detection_profile", "hybrid_document_aware"))
-            prof_idx = prof_opts.index(default_prof) if default_prof in prof_opts else 0
-            selected_profile = st.selectbox(
-                "Detection Profile",
-                options=prof_opts,
-                index=prof_idx,
-                key="privacy_profile_select",
-            )
             cat_filter = st.multiselect(
-                "Canonical Categories & Indian Subtypes (empty = all)",
+                "Sensitive Information Categories (empty = all)",
                 options=[*PII_CANONICAL_CATEGORIES, *PII_INDIAN_SUBTYPES],
                 key="privacy_cat_filter",
             )
             include_indian = st.checkbox(
-                "Enable Indian PII Rules (AADHAAR, PAN, UPI_ID)",
+                "Enable Indian ID & Payment Rules (Aadhaar, PAN, UPI ID)",
                 value=bool(prefs.get("include_indian_pii", True)),
                 key="privacy_indian_toggle",
             )
 
-        eff_profile = "hybrid_document_aware" if selected_profile == "neural_fallback" else selected_profile
-        use_neural_only = selected_profile == "neural_fallback"
+        eff_profile = "hybrid_document_aware"
+        use_neural_only = False
 
         st.markdown(
             clean_html(
@@ -281,10 +291,14 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
 
         if active_pii:
             total_det = int(active_pii.get("total_detected_entities", 0))
-            total_masked = int(active_pii.get("total_masked_entities", total_det if mask_res or proc_res else 0))
-            uncertain = int(active_pii.get("uncertain_detections", 0))
+            total_masked = int(active_pii.get("total_masked_entities", total_det if (mask_res or proc_res) else 0)) if (mask_res or proc_res) else 0
             review_req = bool(active_pii.get("review_required", False))
-            review_reasons = list(active_pii.get("review_reasons") or [])
+            raw_reasons = list(active_pii.get("review_reasons") or [])
+            friendly_reasons = [
+                msg for msg in (_format_pii_review_reason(r) for r in raw_reasons) if msg
+            ]
+            # Deduplicate while preserving order
+            friendly_reasons = list(dict.fromkeys(friendly_reasons))
             counts = dict(active_pii.get("entity_counts_by_category") or {})
             indian_counts = {
                 k: int(v)
@@ -294,35 +308,43 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
             entities_meta = list(active_pii.get("entities_metadata") or active_pii.get("entities") or [])
             masked_text = active_pii.get("masked_text")
 
-            cls_line = ""
-            if cls_summary:
-                cls_line = (
-                    f"<div style='margin-bottom:0.45rem;font-size:0.82rem;'>"
-                    f"<strong>Document ({escape_html(str(proc_res.get('filename', '')))}):</strong> "
-                    f"{escape_html(str(cls_summary.get('predicted_label', 'Unknown')))} "
-                    f"({escape_html(str(proc_res.get('extraction_method', '')))} • {escape_html(str(proc_res.get('page_count', 1)))} page(s))"
-                    f"</div>"
-                )
+            raw_mode = str(active_pii.get("mode") or ("detect_only" if det_res else selected_mode))
+            method_display = "Scan Only (No Masking)" if raw_mode == "detect_only" else mode_labels.get(raw_mode, raw_mode.replace("_", " ").title())
+            review_status_label = "Manual Review Recommended" if review_req else "No Review Flags"
+
+            if proc_res:
+                doc_name = str(proc_res.get("filename") or "Uploaded Document")
+                doc_cat = str((cls_summary or {}).get("predicted_label") or "Unknown")
+            else:
+                doc_name = "Raw Text Input"
+                doc_cat = "Pasted Text"
+
+            reason_block = (
+                "<div style='margin-top:0.55rem;font-size:0.80rem;color:#B45309;line-height:1.45;'>"
+                + "<br>".join(f"• {escape_html(m)}" for m in friendly_reasons)
+                + "</div>"
+                if friendly_reasons
+                else ""
+            )
 
             st.markdown(
                 clean_html(
                     f"""
                     <div class="ds-card" style="margin-bottom:0.85rem;">
-                      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.55rem;">
-                        <div style="font-weight:800;font-size:1.05rem;">
-                          {total_det} Detected • {total_masked if (mask_res or proc_res) else 0} Masked
+                      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.65rem;">
+                        <div>
+                          <div style="font-size:0.74rem;font-weight:700;color:var(--ds-text-secondary);">DOCUMENT &amp; CATEGORY</div>
+                          <div style="font-weight:800;font-size:1.0rem;">{escape_html(doc_name)} • {escape_html(doc_cat)}</div>
                         </div>
-                        {status_badge_html("Manual Review Recommended" if review_req else "No Low-Confidence Flags", tone="warning" if review_req else "success", dot=True)}
+                        {status_badge_html(review_status_label, tone="warning" if review_req else "success", dot=True)}
                       </div>
-                      {cls_line}
-                      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0.45rem;font-size:0.82rem;">
-                        <div><strong>Uncertain Spans:</strong> {uncertain}</div>
-                        <div><strong>Profile:</strong> {escape_html(str(active_pii.get("detection_mode", "n/a")))}</div>
-                        <div><strong>Mode:</strong> {escape_html(str(active_pii.get("mode", "detect_only")))}</div>
-                        <div><strong>Latency:</strong> {escape_html(str(active_pii.get("processing_time_ms", 0)))} ms</div>
+                      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0.5rem;font-size:0.82rem;">
+                        <div><strong>Sensitive Info Detected:</strong> {total_det}</div>
+                        <div><strong>Sensitive Info Masked:</strong> {total_masked}</div>
+                        <div><strong>Masking Method:</strong> {escape_html(method_display)}</div>
+                        <div><strong>Manual Review Status:</strong> {escape_html(review_status_label)}</div>
                       </div>
-                      {f"<div style='margin-top:0.5rem;font-size:0.78rem;color:#B45309;'><strong>Review Reasons:</strong> {escape_html(', '.join(review_reasons))}</div>" if review_reasons else ""}
-                      {f"<div style='margin-top:0.45rem;font-size:0.78rem;'><strong>Indian Subtypes:</strong> {escape_html(', '.join(f'{k}: {v}' for k, v in indian_counts.items()))}</div>" if indian_counts else ""}
+                      {reason_block}
                     </div>
                     """
                 ),
@@ -330,20 +352,17 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
             )
 
             render_entity_breakdown_pills(entities_meta)
-            if proc_res:
-                cls_info = cls_summary or {}
-                render_quality_and_structural_advisories(
-                    ocr_quality_report=proc_res.get("ocr_quality_report"),
-                    extraction_quality_flags=proc_res.get("extraction_quality_flags"),
-                    structural_conflict_detected=bool(cls_info.get("structural_conflict_detected")),
-                    conflicting_evidence=cls_info.get("conflicting_evidence"),
-                    structural_advisory_note=cls_info.get("structural_advisory_note"),
-                    structural_assessment=cls_info.get("structural_assessment"),
-                    manual_review_recommended=bool(cls_info.get("manual_review_recommended", review_req)),
-                    expander_title="Technical OCR & Classification Details",
+            if review_req:
+                render_error_box(
+                    title="Manual Review Notice",
+                    message="Automated detection may miss or misclassify sensitive details. Verify the masked output before sharing.",
+                    tone="warning",
                 )
-            tab_comp, tab_hi, tab_chart, tab_warn = st.tabs(
-                ["Masked Output & Export", "Highlighted Spans", "Category Breakdown", "Warnings & Span Metadata"]
+            else:
+                st.caption("Review the masked output below before copying or exporting.")
+
+            tab_comp, tab_hi, tab_chart = st.tabs(
+                ["Masked Output & Export", "Highlighted Spans", "Category Breakdown"]
             )
 
             with tab_comp:
@@ -434,33 +453,6 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
                     if v > 0 and k not in merged_counts:
                         merged_counts[k] = v
                 render_pii_breakdown_chart(merged_counts)
-
-            with tab_warn:
-                warns = active_pii.get("pii_warnings") or []
-                if warns:
-                    render_consolidated_notices(warns, title="Stage 2 Privacy Advisories", tone="warning")
-                if entities_meta:
-                    import pandas as pd
-
-                    span_rows = [
-                        {
-                            "Entity Category": str(e.get("subtype") or e.get("label") or e.get("entity_type") or "UNKNOWN"),
-                            "Base Type": str(e.get("label") or "UNKNOWN"),
-                            "Confidence": round(float(e.get("confidence", 0.0)), 3) if e.get("confidence") is not None else "n/a",
-                            "Detection Method": str(e.get("detection_method") or e.get("source") or "detector"),
-                            "Review Flag": "Yes" if e.get("review_required") else "No",
-                        }
-                        for e in entities_meta
-                    ]
-                    st.caption(f"Span metadata ({len(entities_meta)} item(s); raw PII substrings omitted):")
-                    st.dataframe(
-                        pd.DataFrame(span_rows),
-                        width="stretch",
-                        hide_index=True,
-                        alt="Detected PII entity metadata summary without raw sensitive substrings",
-                    )
-                    with st.expander("Advanced Technical Details (Raw Span Metadata JSON)", expanded=False):
-                        st.json(entities_meta)
         else:
             render_empty_state(
                 title="No PII Scan Results Loaded",

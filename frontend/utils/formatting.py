@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import html
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    _IST_TZ: tzinfo = ZoneInfo("Asia/Kolkata")
+except ZoneInfoNotFoundError:  # pragma: no cover - defensive fallback if tzdata is absent
+    _IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
 def escape_html(value: object) -> str:
@@ -30,15 +36,47 @@ def format_bytes(num_bytes: int | float | None) -> str:
     return f"{val:.1f} GB"
 
 
+def _parse_utc_datetime(raw_ts: str) -> datetime | None:
+    """Parse ISO-8601 or formatted UTC timestamps into a timezone-aware UTC datetime."""
+    cleaned = raw_ts.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(" UTC"):
+        cleaned_no_tz = cleaned[:-4].strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                return datetime.strptime(cleaned_no_tz, fmt).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
 def format_timestamp(raw_iso: str | None) -> str:
     """Format ISO-8601 timestamps cleanly for metadata cards."""
     if not raw_iso:
         return "Not recorded"
-    try:
-        dt = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
-        return dt.strftime("%Y-%m-%d %H:%M UTC")
-    except ValueError:
+    dt = _parse_utc_datetime(str(raw_iso))
+    if dt is None:
         return str(raw_iso)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def format_ist_timestamp(raw_ts: str | None, *, include_seconds: bool = False) -> str:
+    """Convert backend UTC or ISO-8601 timestamps cleanly to IST (Asia/Kolkata) for display."""
+    if not raw_ts:
+        return "Not recorded"
+    dt = _parse_utc_datetime(str(raw_ts))
+    if dt is None:
+        return str(raw_ts)
+    ist_dt = dt.astimezone(_IST_TZ)
+    fmt = "%d %b %Y, %I:%M:%S %p IST" if include_seconds else "%d %b %Y, %I:%M %p IST"
+    return ist_dt.strftime(fmt)
 
 
 def truncate_text(text: str, *, max_chars: int = 180) -> str:
