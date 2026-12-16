@@ -192,7 +192,8 @@ def render_library_view(snapshot: BackendReadinessSnapshot) -> None:
     if isinstance(search_res, dict):
         matches = search_res.get("matches") or []
         suff = bool(search_res.get("has_sufficient_evidence"))
-        st.markdown(f"#### Search Results ({len(matches)} match(es))")
+        match_word = "match" if len(matches) == 1 else "matches"
+        st.markdown(f"#### Search Results ({len(matches)} {match_word})")
         if matches and not suff:
             st.caption("Only partial or low-relevance matches were found in your saved documents.")
         if not matches:

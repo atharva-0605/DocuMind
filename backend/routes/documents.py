@@ -186,6 +186,14 @@ async def process_document(
         use_neural_fallback = _parse_bool_form(
             form_fields.get("use_neural_fallback"), default=False, field_name="use_neural_fallback"
         )
+        include_extracted_text = (
+            auth_session is not None
+            and _parse_bool_form(
+                form_fields.get("include_extracted_text"),
+                default=False,
+                field_name="include_extracted_text",
+            )
+        )
     except Exception:
         await target.close()
         raise
@@ -199,6 +207,7 @@ async def process_document(
         reviewed_spans=reviewed_spans,
         detection_profile=detection_profile,
         use_neural_fallback=use_neural_fallback,
+        include_extracted_text=include_extracted_text,
         request_id=request_id,
         model_service=model_service,
         pii_service=pii_service,

@@ -400,6 +400,13 @@ def mask_sensitive_text(
             raise DetectionExecutionError(f"PII detection failed cleanly without returning unmasked text: {exc}") from exc
 
     all_detected = list(detected_canon) + list(detected_supp)
+    resolved_detected = (
+        _merge_covered_intervals(
+            [_validate_and_normalize_span(sp, len(text), source_kind="detected") for sp in all_detected]
+        )
+        if all_detected
+        else []
+    )
 
     # 2. Validate & apply optional manual review spans cleanly
     merged_candidates = _apply_reviewed_spans(all_detected, reviewed_spans or (), len(text))
@@ -493,7 +500,7 @@ def mask_sensitive_text(
         "masked_text": masked_text,
         "mode": mode,
         "detection_mode": detection_mode,
-        "total_detected_entities": len(all_detected),
+        "total_detected_entities": len(resolved_detected),
         "total_masked_entities": len(final_intervals),
         "entity_counts_by_category": dict(sorted(cat_counts.items())),
         "supplemental_indian_pii_counts": {k: int(indian_counts.get(k, 0)) for k in ("AADHAAR", "PAN", "UPI_ID")},

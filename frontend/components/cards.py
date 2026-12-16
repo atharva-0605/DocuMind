@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import streamlit as st
@@ -264,27 +266,37 @@ def render_ai_processing_indicator(
     *,
     label: str = "Pipeline Ready (Standby)",
     progress_percent: int = 0,
+    tone: str = "primary",
 ) -> None:
-    """Render lightweight animated SVG pulse + gradient progress track."""
+    """Render lightweight animated SVG pulse + status-aware gradient progress track."""
     svg_path = ANIMATIONS_DIR / "pipeline_pulse.svg"
     pulse_svg = svg_path.read_text(encoding="utf-8").strip() if svg_path.is_file() else ""
     pct = max(0, min(100, int(progress_percent)))
+    tone_cfg = {
+        "success": ("check-circle", "#059669", "ds-progress-fill ds-progress-fill-success", "#065F46", False),
+        "error": ("x-circle", "#DC2626", "ds-progress-fill ds-progress-fill-error", "#991B1B", False),
+        "warning": ("alert-triangle", "#D97706", "ds-progress-fill ds-progress-fill-warning", "#92400E", False),
+        "neutral": ("info", "#475569", "ds-progress-fill ds-progress-fill-neutral", "#334155", False),
+        "primary": ("cpu", "#6366F1", "ds-progress-fill", "var(--ds-text-primary)", True),
+    }.get(tone, ("cpu", "#6366F1", "ds-progress-fill", "var(--ds-text-primary)", True))
+    icon_name, icon_color, fill_cls, label_color, show_pulse = tone_cfg
+    pulse_html = f'<div style="max-width:155px;">{pulse_svg}</div>' if (show_pulse and pulse_svg) else ""
     st.markdown(
         clean_html(
             f"""
             <div class="ds-card-glass">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.55rem;">
                 <div style="display:flex;align-items:center;gap:0.5rem;">
-                  {lucide_icon("cpu", size=17, color="#6366F1")}
-                  <span style="font-weight:700;font-size:0.86rem;">{escape_html(label)}</span>
+                  {lucide_icon(icon_name, size=17, color=icon_color)}
+                  <span style="font-weight:700;font-size:0.86rem;color:{label_color};">{escape_html(label)}</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:0.55rem;">
-                  <span style="font-size:0.76rem;font-weight:700;color:var(--ds-primary);">{pct}%</span>
-                  <div style="max-width:155px;">{pulse_svg}</div>
+                  <span style="font-size:0.76rem;font-weight:700;color:{icon_color};">{pct}%</span>
+                  {pulse_html}
                 </div>
               </div>
               <div class="ds-progress-track">
-                <div class="ds-progress-fill" style="width:{pct}%;"></div>
+                <div class="{fill_cls}" style="width:{pct}%;"></div>
               </div>
             </div>
             """
@@ -394,6 +406,112 @@ def render_entity_breakdown_pills(
     )
 
 
+_MONETARY_FIELD_KEYS: frozenset[str] = frozenset(
+    {
+        "subtotal",
+        "tax",
+        "tax_amount",
+        "discount",
+        "discount_amount",
+        "total_amount",
+        "amount_due",
+        "amount_paid",
+        "outstanding_balance",
+        "unit_price",
+        "amount",
+        "fee",
+    }
+)
+_CURRENCY_SYMBOLS: dict[str, str] = {
+    "INR": "₹",
+    "RS": "₹",
+    "RS.": "₹",
+    "RUPEES": "₹",
+    "₹": "₹",
+    "USD": "$",
+    "US$": "$",
+    "$": "$",
+    "EUR": "€",
+    "€": "€",
+    "GBP": "£",
+    "£": "£",
+}
+
+
+def _group_indian_integer(int_digits: str) -> str:
+    if len(int_digits) <= 3:
+        return int_digits
+    last3 = int_digits[-3:]
+    rem = int_digits[:-3]
+    groups: list[str] = []
+    while len(rem) > 2:
+        groups.append(rem[-2:])
+        rem = rem[:-2]
+    if rem:
+        groups.append(rem)
+    groups.reverse()
+    return ",".join(groups) + "," + last3
+
+
+def format_monetary_value(val: Any, *, currency: str | None = None) -> str:
+    """Format finite numeric amounts using the document's actual currency and digit grouping without fabricating values."""
+    if val is None or val == "" or isinstance(val, (bool, list, dict)):
+        return _format_field_value(val)
+    raw = str(val).strip()
+    if not raw or (raw.startswith("[") and raw.endswith("]")):
+        return _format_field_value(val)
+
+    cleaned = re.sub(r"^[\s$\u20b9\u20ac\u00a3]+|[\s]+$", "", raw).replace(",", "")
+    try:
+        dec = Decimal(cleaned)
+    except InvalidOperation:
+        return _format_field_value(val)
+    if not dec.is_finite():
+        return _format_field_value(val)
+
+    sign = "-" if cleaned.startswith("-") else ""
+    unsigned = cleaned[1:] if cleaned.startswith(("-", "+")) else cleaned
+    if "." in unsigned:
+        int_part, frac_part = unsigned.split(".", 1)
+        frac_str = "." + frac_part
+    else:
+        int_part, frac_str = unsigned, ""
+    int_part = int_part or "0"
+
+    cur_raw = str(currency or "").strip()
+    cur_norm = cur_raw.upper()
+    sym = _CURRENCY_SYMBOLS.get(cur_norm)
+    use_indian = cur_norm in {"INR", "RS", "RS.", "RUPEES", "₹"}
+    grouped_int = _group_indian_integer(int_part) if use_indian else f"{int(int_part):,}"
+    num_str = f"{grouped_int}{frac_str}"
+
+    if sym:
+        return f"{sign}{sym}{num_str}"
+    if cur_raw and not (cur_raw.startswith("[") and cur_raw.endswith("]")):
+        return f"{sign}{cur_raw} {num_str}"
+    return f"{sign}{num_str}"
+
+
+def _humanize_validation_field_name(raw_name: str) -> str:
+    """Convert internal validation paths such as line_items[0].amount into readable labels."""
+    text = str(raw_name or "").strip()
+    m = re.match(
+        r"^(line[\s_]+items|items[\s_]+or[\s_]+fees)\[(\d+)\](?:\.([A-Za-z0-9_\s]+))?$",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        kind_raw = m.group(1).lower().replace(" ", "_")
+        prefix = "Line Item" if "line" in kind_raw else "Item / Fee"
+        idx_num = int(m.group(2)) + 1
+        sub = (m.group(3) or "").strip()
+        if sub:
+            sub_lbl = sub.replace("_", " ").strip().title()
+            return f"{prefix} {idx_num} — {sub_lbl}"
+        return f"{prefix} {idx_num}"
+    return text.replace("_", " ").strip().title()
+
+
 def _format_field_value(val: Any) -> str:
     """Format extracted values cleanly for structured cards without fabricating content."""
     if val is None or val == "" or val == []:
@@ -426,17 +544,24 @@ def render_key_value_grid(
     badge: str | None = None,
     badge_tone: str = "primary",
     skip_keys: Sequence[str] = ("supporting_evidence",),
+    currency: str | None = None,
 ) -> None:
     """Render extracted structured data as clean readable SaaS cards instead of raw JSON."""
     if not data:
         return
     skip_set = set(skip_keys)
+    eff_currency = currency or (str(data.get("currency")).strip() if data.get("currency") else None)
     cells: list[str] = []
     for k, v in data.items():
         if str(k) in skip_set:
             continue
+        k_norm = str(k).strip().lower()
         label = str(k).replace("_", " ").strip().title()
-        formatted = _format_field_value(v)
+        formatted = (
+            format_monetary_value(v, currency=eff_currency)
+            if k_norm in _MONETARY_FIELD_KEYS
+            else _format_field_value(v)
+        )
         cells.append(
             f'<div class="ds-kv-item">'
             f'<div class="ds-kv-label">{escape_html(label)}</div>'
@@ -497,16 +622,47 @@ _EXTRACTION_META_KEYS: frozenset[str] = frozenset(
 _CATEGORY_EXTRACTION_LAYOUTS: dict[str, dict[str, Any]] = {
     "Invoice": {
         "groups": (
-            ("Invoice Overview", ("vendor_name", "recipient_name", "invoice_number", "invoice_date", "due_date", "payment_terms", "currency")),
-            ("Financial Summary", ("subtotal", "tax_amount", "discount_amount", "total_amount")),
+            (
+                "Invoice Overview",
+                (
+                    "seller_name",
+                    "vendor_name",
+                    "seller_details",
+                    "buyer_name",
+                    "recipient_name",
+                    "buyer_details",
+                    "invoice_reference",
+                    "invoice_number",
+                    "invoice_date",
+                    "due_date",
+                    "payment_terms",
+                    "currency",
+                ),
+            ),
+            ("Financial Summary", ("subtotal", "tax", "tax_amount", "discount", "discount_amount", "total_amount", "amount_due")),
             ("Notes", ("notes",)),
         ),
         "tables": (("line_items", "Line Items"),),
     },
     "Receipt": {
         "groups": (
-            ("Merchant & Transaction", ("merchant_name", "receipt_number", "transaction_date", "transaction_time", "payment_method", "currency")),
-            ("Amounts", ("subtotal", "tax_amount", "total_amount", "amount_paid")),
+            (
+                "Merchant & Transaction",
+                (
+                    "issuing_organization",
+                    "merchant_name",
+                    "payer_or_recipient_placeholder",
+                    "receipt_or_voucher_reference",
+                    "receipt_number",
+                    "payment_date",
+                    "transaction_date",
+                    "transaction_time",
+                    "payment_method",
+                    "payment_reference",
+                    "currency",
+                ),
+            ),
+            ("Financial Summary", ("subtotal", "tax", "tax_amount", "discount", "discount_amount", "total_amount", "amount_paid", "amount_due", "outstanding_balance")),
             ("Notes", ("notes",)),
         ),
         "tables": (("items_or_fees", "Items & Fees"),),
@@ -539,7 +695,7 @@ _CATEGORY_EXTRACTION_LAYOUTS: dict[str, dict[str, Any]] = {
 }
 
 
-def _render_compact_table(title: str, rows_raw: Sequence[Any]) -> None:
+def _render_compact_table(title: str, rows_raw: Sequence[Any], *, currency: str | None = None) -> None:
     """Render a list of structured item dictionaries as a clean dataframe table."""
     dict_rows = [dict(r) for r in rows_raw if isinstance(r, Mapping)]
     if not dict_rows:
@@ -548,6 +704,7 @@ def _render_compact_table(title: str, rows_raw: Sequence[Any]) -> None:
     for row in dict_rows:
         formatted_row: dict[str, Any] = {}
         for col, val in row.items():
+            col_norm = str(col).strip().lower()
             col_label = str(col).replace("_", " ").strip().title()
             if isinstance(val, bool):
                 formatted_row[col_label] = "Yes" if val else "No"
@@ -555,6 +712,8 @@ def _render_compact_table(title: str, rows_raw: Sequence[Any]) -> None:
                 formatted_row[col_label] = _format_field_value(val)
             elif val is None or val == "":
                 formatted_row[col_label] = "—"
+            elif col_norm in _MONETARY_FIELD_KEYS:
+                formatted_row[col_label] = format_monetary_value(val, currency=currency)
             else:
                 formatted_row[col_label] = val
         clean_rows.append(formatted_row)
@@ -612,6 +771,7 @@ def render_structured_extraction_panel(
     )
 
     layout = _CATEGORY_EXTRACTION_LAYOUTS.get(cat, {"groups": (), "tables": ()})
+    doc_currency = str(fields.get("currency")).strip() if fields.get("currency") else None
     consumed_keys: set[str] = {"supporting_evidence"}
 
     for group_title, keys in layout.get("groups", ()):
@@ -628,6 +788,7 @@ def render_structured_extraction_panel(
                 data=non_empty,
                 icon="file-text",
                 skip_keys=("supporting_evidence",),
+                currency=doc_currency,
             )
 
     for table_key, table_title in layout.get("tables", ()):
@@ -635,7 +796,7 @@ def render_structured_extraction_panel(
             consumed_keys.add(table_key)
             val = fields.get(table_key)
             if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) and val:
-                _render_compact_table(table_title, val)
+                _render_compact_table(table_title, val, currency=doc_currency)
 
     # Render any unmapped remaining fields dynamically so no real extracted data is dropped.
     remaining_kv: dict[str, Any] = {}
@@ -654,9 +815,10 @@ def render_structured_extraction_panel(
             data=remaining_kv,
             icon="file-text",
             skip_keys=("supporting_evidence",),
+            currency=doc_currency,
         )
     for t_title, t_rows in remaining_tables:
-        _render_compact_table(t_title, t_rows)
+        _render_compact_table(t_title, t_rows, currency=doc_currency)
 
     masked_fields = [str(f).replace("_", " ").title() for f in (extraction.get("masked_fields") or []) if str(f).strip()]
     missing_fields = [str(f).replace("_", " ").title() for f in (extraction.get("missing_fields") or []) if str(f).strip()]
@@ -754,7 +916,7 @@ def render_validation_results_panel(validation: Mapping[str, Any] | None) -> Non
                 or ch.get("reason")
                 or cst.replace("_", " ").title()
             )
-            entry = (cname.replace("_", " ").title(), detail)
+            entry = (_humanize_validation_field_name(cname), detail)
             if cst in {"passed", "pass", "ok", "valid", "consistent", "true"}:
                 passed_items.append(entry)
             elif cst in {"failed", "fail", "error", "inconsistent", "invalid", "mismatch"}:
@@ -763,7 +925,7 @@ def render_validation_results_panel(validation: Mapping[str, Any] | None) -> Non
                 warning_items.append(entry)
     elif isinstance(checks, Mapping):
         for k, v in checks.items():
-            label = str(k).replace("_", " ").title()
+            label = _humanize_validation_field_name(str(k))
             if isinstance(v, Mapping):
                 cst = str(v.get("status") or "unknown").lower()
                 detail = str(v.get("message") or v.get("detail") or cst)

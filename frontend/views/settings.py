@@ -5,13 +5,12 @@ from __future__ import annotations
 import streamlit as st
 
 from frontend.components import (
-    ensure_backend_snapshot,
     lucide_icon,
     render_error_box,
     render_page_header,
     status_badge_html,
 )
-from frontend.config import APP_NAME, APP_VERSION, MASKING_MODES, PAGE_MAP, is_trusted_backend_url
+from frontend.config import APP_VERSION, MASKING_MODES, PAGE_MAP
 from frontend.services.api_client import BackendReadinessSnapshot, DocuSafeAPIClient
 from frontend.utils.formatting import clean_html, escape_html
 from frontend.utils.state import (
@@ -20,6 +19,28 @@ from frontend.utils.state import (
     set_active_page,
     sync_preferences_to_widgets,
 )
+
+
+def _humanize_service_status(svc_key: str, d: Any) -> tuple[str, str]:
+    """Translate internal readiness diagnostics into readable status badges (Ready / Enabled / Unavailable)."""
+    if not d or not d.reachable:
+        return "Unavailable", "neutral"
+    payload = getattr(d, "payload", None) or {}
+    if svc_key in ("classification", "pii"):
+        return ("Ready", "success") if (d.status_code == 200 and payload.get("ready", True)) else ("Unavailable", "warning")
+    if svc_key == "genai":
+        if payload.get("genai_enabled") and payload.get("api_key_configured"):
+            return "Enabled", "success"
+        return "Unavailable", "neutral"
+    if svc_key == "rag":
+        if payload.get("rag_enabled") and payload.get("vector_store_ready", True):
+            return "Ready", "success"
+        return "Unavailable", "neutral"
+    if svc_key == "agents":
+        if payload.get("agent_enabled"):
+            return "Ready", "success"
+        return "Unavailable", "neutral"
+    return "Ready" if d.status_code == 200 else "Unavailable", "success" if d.status_code == 200 else "neutral"
 
 
 def _api_client() -> DocuSafeAPIClient:
@@ -53,7 +74,12 @@ def render_settings_view(snapshot: BackendReadinessSnapshot) -> None:
         st.markdown("<div style='height:0.4rem;'></div>", unsafe_allow_html=True)
 
     with col_left:
-        st.markdown("#### Authenticated Account Profile")
+        st.markdown("#### Account Profile")
+        profile_badge_html = (
+            ""
+            if authed
+            else status_badge_html("Sign In Required", tone="warning")
+        )
         st.markdown(
             clean_html(
                 f"""
@@ -68,7 +94,7 @@ def render_settings_view(snapshot: BackendReadinessSnapshot) -> None:
                         <div style="font-size:0.78rem;color:var(--ds-text-secondary);">{escape_html(str(user.get("email") or ""))}</div>
                       </div>
                     </div>
-                    {status_badge_html("Verified Account" if authed else "Sign In Required", tone="success" if authed else "warning")}
+                    {profile_badge_html}
                   </div>
                 </div>
                 """
@@ -146,7 +172,8 @@ def render_settings_view(snapshot: BackendReadinessSnapshot) -> None:
                         )
 
         st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
-        st.markdown("#### Change Password (Revokes Active Sessions)")
+        st.markdown("#### Change Password")
+        st.caption("Updating your password revokes all active sessions and signs you out.")
         with st.form("settings_change_password_form", clear_on_submit=True):
             cur_pw = st.text_input("Current Password", type="password", placeholder="Enter current password")
             new_pw1 = st.text_input("New Password", type="password", placeholder="Minimum 8 characters")
@@ -194,65 +221,15 @@ def render_settings_view(snapshot: BackendReadinessSnapshot) -> None:
             ("agents", "AI Agent Workflows"),
         ):
             d = snapshot.services.get(svc_key)
-            summary = d.summary if d else "Unchecked"
-            tone = "success" if (d and d.reachable and ("Ready" in summary or "Enabled" in summary)) else ("primary" if (d and d.reachable) else "neutral")
+            status_text, tone = _humanize_service_status(svc_key, d)
             st.markdown(
                 clean_html(
                     f"""
                     <div class="ds-card-static" style="padding:0.75rem 1rem;margin-bottom:0.55rem;display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
                       <span style="font-size:0.85rem;font-weight:600;">{escape_html(svc_title)}</span>
-                      {status_badge_html(summary, tone=tone, dot=True)}
+                      {status_badge_html(status_text, tone=tone, dot=True)}
                     </div>
                     """
                 ),
                 unsafe_allow_html=True,
             )
-
-        st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
-        with st.expander("Advanced Diagnostics & Endpoint Configuration", expanded=False):
-            m_info = snapshot.model_info or {}
-            rag_p = (snapshot.services.get("rag").payload if snapshot.services.get("rag") else {}) or {}
-            ge_p = (snapshot.services.get("genai").payload if snapshot.services.get("genai") else {}) or {}
-            ag_p = (snapshot.services.get("agents").payload if snapshot.services.get("agents") else {}) or {}
-
-            diag_rows = [
-                ("Application", f"{APP_NAME} ({APP_VERSION})"),
-                ("User Scope ID", str(user.get("user_id") or "-")),
-                ("Backend Connectivity", f"{snapshot.overall_status} ({snapshot.base_url})"),
-                ("Active Classifier", str(m_info.get("active_model_version", "v2 (offline/pending)"))),
-                ("Embedding Model", str(rag_p.get("embedding_model", "sentence-transformers/all-MiniLM-L6-v2 (384-D)"))),
-                ("Configured Gemini Model", str(ge_p.get("configured_model", ag_p.get("configured_gemini_model", "gemini-3.5-flash-lite")))),
-                ("External Tracing", "Disabled" if ge_p.get("external_tracing_enabled") is False else "Disabled by default"),
-                ("Production Approved", "false (Local Academic / Portfolio Build)"),
-            ]
-            rows_markup = "".join(
-                clean_html(
-                    f"""
-                    <div style="display:flex;justify-content:space-between;gap:0.65rem;padding:0.5rem 0;border-bottom:1px solid #E2E8F0;font-size:0.82rem;">
-                      <span style="color:var(--ds-text-secondary);font-weight:600;">{escape_html(k)}</span>
-                      <span style="font-weight:700;text-align:right;overflow-wrap:anywhere;">{escape_html(v)}</span>
-                    </div>
-                    """
-                )
-                for k, v in diag_rows
-            )
-            st.markdown(clean_html(f'<div style="margin-bottom:0.85rem;">{rows_markup}</div>'), unsafe_allow_html=True)
-
-            new_url = st.text_input(
-                "FastAPI Backend Base URL",
-                value=st.session_state.get("backend_base_url", "http://127.0.0.1:8000"),
-                key="settings_backend_url_input",
-            )
-            if st.button("Update URL & Probe Readiness", key="settings_probe_btn", type="primary", width="stretch"):
-                cleaned = (new_url or "").strip().rstrip("/") or "http://127.0.0.1:8000"
-                trusted, reason = is_trusted_backend_url(cleaned)
-                if not trusted:
-                    render_error_box(
-                        title="Untrusted Backend Endpoint Rejected",
-                        message=reason or "Backend endpoint override restricted to trusted local dev URLs.",
-                        tone="error",
-                    )
-                else:
-                    st.session_state["backend_base_url"] = cleaned
-                    ensure_backend_snapshot(force_refresh=True)
-                    st.rerun()

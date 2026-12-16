@@ -55,6 +55,8 @@ from ml.pii.masking import (
     MaskingMode,
     PIIMaskingService,
     SpanValidationError,
+    _merge_covered_intervals,
+    _validate_and_normalize_span,
     get_cached_pii_model,
 )
 from ml.pii.schema import PII_ENTITY_TYPES
@@ -397,6 +399,7 @@ def _detect_sync(
     indian_counts: Counter[str] = Counter()
     uncertain = 0
 
+    raw_candidates: list[dict[str, Any]] = []
     for sp in list(canon) + list(supp):
         lbl = str(sp["label"])
         sub = sp.get("subtype")
@@ -407,6 +410,14 @@ def _detect_sync(
         en = int(sp["end"])
         if st < 0 or en > len(text) or st >= en:
             continue
+        raw_candidates.append(_validate_and_normalize_span(sp, len(text), source_kind="detected"))
+
+    resolved_spans = _merge_covered_intervals(raw_candidates)
+    for sp in resolved_spans:
+        lbl = str(sp["label"])
+        sub = sp.get("subtype")
+        st = int(sp["start"])
+        en = int(sp["end"])
         is_uncertain = bool(sp.get("review_required", False))
         if is_uncertain:
             uncertain += 1
@@ -671,6 +682,7 @@ async def process_uploaded_document(
     reviewed_spans: Sequence[Mapping[str, Any]] | None,
     detection_profile: str = "hybrid_document_aware",
     use_neural_fallback: bool,
+    include_extracted_text: bool = False,
     request_id: str,
     model_service: ModelService,
     pii_service: PIIService,
@@ -804,6 +816,7 @@ async def process_uploaded_document(
         production_approved=False,
         extraction_quality_flags=list(extracted.extraction_quality_flags),
         ocr_quality_report=extracted.ocr_quality_report,
+        extracted_text=(extracted.raw_text if include_extracted_text else None),
         processing_time_ms=total_ms,
         classification_time_ms=cls_ms,
         pii_processing_time_ms=float(mask_out["processing_time_ms"]),

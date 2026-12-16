@@ -97,6 +97,13 @@ class AgentPrivacyReviewState(BaseModel):
     external_payload_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     human_approval_granted: bool = False
     approval_gate: str | None = None
+    privacy_scope: str | None = None
+    stats_available: bool = False
+    previously_masked_content: bool = False
+    saved_chunks_reviewed: int | None = None
+    newly_detected_in_question: int | None = None
+    newly_masked_in_question: int | None = None
+    uncertain_in_question: int | None = None
 
 
 class PendingHumanApprovalState(BaseModel):

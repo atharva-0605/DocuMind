@@ -30,6 +30,34 @@ _SUGGESTED_PROMPTS: tuple[str, ...] = (
 )
 
 
+def _build_readable_rag_preview(prep: dict) -> str:
+    """Format a clean human-readable Q&A preview without internal chunk IDs or operation tags."""
+    question = str(prep.get("sanitized_question") or "").strip()
+    if not question:
+        raw_payload = str(prep.get("proposed_outbound_payload") or "")
+        if "QUESTION:\n" in raw_payload and "\n\nRETRIEVED_CONTEXT:" in raw_payload:
+            question = raw_payload.split("QUESTION:\n", 1)[1].split("\n\nRETRIEVED_CONTEXT:", 1)[0].strip()
+
+    chunks = prep.get("retrieved_chunks") or []
+    parts: list[str] = []
+    if question:
+        parts.append(f"Question:\n{question}")
+    if chunks:
+        excerpt_lines: list[str] = []
+        for idx_c, ch in enumerate(chunks, start=1):
+            if not isinstance(ch, dict):
+                continue
+            dname = str(ch.get("document_name") or "Saved Document").strip()
+            pnum = ch.get("page_number")
+            hdr = f"{idx_c}. {dname}" + (f" (Page {pnum})" if pnum is not None else "")
+            body = str(ch.get("chunk_text") or "").strip()
+            if body:
+                excerpt_lines.append(f"{hdr}\n{body}")
+        if excerpt_lines:
+            parts.append("Relevant Document Content:\n" + "\n\n".join(excerpt_lines))
+    return "\n\n".join(parts).strip()
+
+
 def render_chatbot_view(snapshot: BackendReadinessSnapshot) -> None:
     """Render conversational document Q&A with privacy review, mandatory approval, and verified citations."""
     rag_diag = snapshot.services.get("rag")
@@ -121,6 +149,11 @@ def render_chatbot_view(snapshot: BackendReadinessSnapshot) -> None:
             ),
             requested_operation="grounded_rag_qa",
             outbound_payload=payload_text,
+            readable_preview=_build_readable_rag_preview(prep),
+            request_details={
+                "Excerpts Selected": prep.get("retrieved_chunks_count"),
+                "Preparation Reference": prep_id,
+            },
             payload_sha256=sha,
             checkpoint_id=prep_id,
             status_label="Ready to Approve" if suff else "Insufficient Evidence",

@@ -115,6 +115,7 @@ _METHOD_RANK: dict[str, int] = {
     "bank_iban_mod97": 94,
     "indian_aadhaar_verhoeff": 93,
     "indian_pan_regex": 90,
+    "contextual_aadhaar_unverified": 89,
     "email_rfc_selective": 88,
     "id_ssn_hyphenated": 86,
     "passport_context_disambiguated": 84,
@@ -493,6 +494,37 @@ def _trim_span_punctuation(text: str, span: Mapping[str, Any]) -> dict[str, Any]
     return out
 
 
+_ADDRESS_FIELD_LABEL_STOP_RE = re.compile(
+    r"(?:"
+    r"(?:\n|\|)\s*(?:[A-Za-z][A-Za-z0-9 ./'-]{1,28}\s*[:=]|"
+    r"(?:phone|mobile|tel(?:ephone)?|contact|email|e-mail|pan|aadhaar|aadhar|uid|passport|dob|date|status|pin(?:\s*code)?)\b)"
+    r"|"
+    r"(?:^|\s|[|,;/])\s*(?:e-?mail|phone|mobile|tel(?:ephone)?|contact(?:\s+no\.?)?|pan(?:\s+no\.?)?|aadhaar(?:\s+no\.?)?|aadhar|uidai|dob|date\s+of\s+birth|passport(?:\s+no\.?)?|student[\s-]*id|employee[\s-]*id|roll\s*no\.?|pin(?:\s*code)?|postal\s*code|invoice\s*(?:no\.?|#)|status)\s*[:=\-#]"
+    r")",
+    re.IGNORECASE,
+)
+_AADHAAR_12GROUP_RE = re.compile(r"(?<!\d)(?:\d{4}[\s-]\d{4}[\s-]\d{4}|\d{12})(?!\d)")
+
+
+def _trim_address_field_boundary(text: str, span: Mapping[str, Any]) -> dict[str, Any]:
+    """Ensure ADDRESS spans never swallow adjacent document field labels across lines or columns."""
+    out = dict(span)
+    if out.get("label") != "ADDRESS":
+        return out
+    st, en = int(out["start"]), int(out["end"])
+    sub = text[st:en]
+    stop_m = _ADDRESS_FIELD_LABEL_STOP_RE.search(sub)
+    if stop_m:
+        en = st + stop_m.start()
+        while st < en and text[en - 1] in " \t\r\n,;|/-:":
+            en -= 1
+    else:
+        while st < en and text[en - 1] in "\r\n|":
+            en -= 1
+    out["start"], out["end"] = st, en
+    return out
+
+
 def _repair_email_span(text: str, span: Mapping[str, Any], upi_spans: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     out = dict(span)
     if out["label"] != "EMAIL":
@@ -626,8 +658,33 @@ def postprocess_pii_spans(
                 if not protected:
                     continue
 
+        # Never classify a 12-digit (or partial fragment) Aadhaar-context number as CREDIT_CARD
+        if item["label"] == "CREDIT_CARD" and item["detection_method"] == "neural_distilbert":
+            sub_digits = re.sub(r"\D", "", text[st:en])
+            if len(sub_digits) < 13 and not base.luhn_is_valid(sub_digits):
+                wider_left = text[max(0, st - 48) : st]
+                if _AADHAAR_CONTEXT_RE.search(wider_left):
+                    for am in _AADHAAR_12GROUP_RE.finditer(text, max(0, st - 20), min(len(text), en + 20)):
+                        if max(am.start(), st) < min(am.end(), en):
+                            item["start"] = am.start()
+                            item["end"] = am.end()
+                            st, en = item["start"], item["end"]
+                            break
+                    a_digits = re.sub(r"\D", "", text[st:en])
+                    if verhoeff_is_valid(a_digits):
+                        item["label"] = "ID_NUMBER"
+                        item["subtype"] = "AADHAAR"
+                        item["detection_method"] = "indian_aadhaar_verhoeff"
+                    else:
+                        item["label"] = "ID_NUMBER"
+                        item["subtype"] = None
+                        item["detection_method"] = "contextual_aadhaar_unverified"
+                        item["review_required"] = True
+
         if cfg.enable_punctuation_trim:
             item = _trim_span_punctuation(text, item)
+        if item["label"] == "ADDRESS":
+            item = _trim_address_field_boundary(text, item)
         if cfg.enable_email_boundary_repair and item["label"] == "EMAIL":
             item = _repair_email_span(text, item, upi_spans)
         if item["start"] < item["end"]:
@@ -639,6 +696,8 @@ def postprocess_pii_spans(
         merge_person=cfg.enable_person_fragment_merge,
         merge_address=cfg.enable_address_fragment_merge,
     )
+    working = [_trim_address_field_boundary(text, sp) if sp.get("label") == "ADDRESS" else sp for sp in working]
+    working = [sp for sp in working if sp["start"] < sp["end"]]
 
     for dsp in deterministic_spans:
         item = dict(dsp)

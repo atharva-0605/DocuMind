@@ -442,6 +442,9 @@ def _tool_detect_pii(
         hybrid_config=DOCUMENT_AWARE_PII_CONFIG,
     )
     state.privacy_review_status.pii_inspected = True
+    state.privacy_review_status.stats_available = True
+    if state.privacy_review_status.privacy_scope is None:
+        state.privacy_review_status.privacy_scope = "inspection_only"
     state.privacy_review_status.total_entities_detected = int(res["total_detected_entities"])
     state.privacy_review_status.uncertain_detections = int(res["uncertain_detections"])
     state.privacy_review_status.review_required = bool(res["review_required"]) or state.privacy_review_status.review_required
@@ -509,6 +512,8 @@ def _tool_mask_pii(
     entry.masked_text = str(res["masked_text"])
     state.privacy_review_status.pii_inspected = True
     state.privacy_review_status.pii_masked = True
+    state.privacy_review_status.stats_available = True
+    state.privacy_review_status.privacy_scope = "document"
     state.privacy_review_status.total_entities_detected = int(res["total_detected_entities"])
     state.privacy_review_status.total_entities_masked = int(res["total_masked_entities"])
     state.privacy_review_status.uncertain_detections = int(res["uncertain_detections"])
@@ -585,7 +590,9 @@ def _tool_prepare_document_analysis(
     mask_res = getattr(internal_state, "pii_masking_result", None)
     state.privacy_review_status.pii_inspected = True
     state.privacy_review_status.pii_masked = True
+    state.privacy_review_status.privacy_scope = "document"
     if mask_res is not None:
+        state.privacy_review_status.stats_available = True
         state.privacy_review_status.total_entities_detected = max(
             state.privacy_review_status.total_entities_detected,
             int(getattr(mask_res, "total_detected_entities", 0)),
@@ -870,8 +877,24 @@ def _tool_prepare_document_qa(
             f"PostgreSQL vector store unavailable during Q&A preparation ({type(exc).__name__})."
         ) from exc
 
+    q_det = getattr(prep, "question_detected_entities", None)
+    q_mask = getattr(prep, "question_masked_entities", None)
+    q_unc = int(getattr(prep, "question_uncertain_detections", 0) or 0)
+    chunk_extra = int(getattr(prep, "chunk_additional_redactions", 0) or 0)
+    chunks_n = int(getattr(prep, "retrieved_chunks_count", len(getattr(prep, "retrieved_chunks", []) or [])))
+
     state.privacy_review_status.pii_inspected = True
     state.privacy_review_status.pii_masked = True
+    state.privacy_review_status.privacy_scope = "saved_documents_qa"
+    state.privacy_review_status.previously_masked_content = True
+    state.privacy_review_status.saved_chunks_reviewed = chunks_n
+    state.privacy_review_status.stats_available = q_det is not None or q_mask is not None
+    state.privacy_review_status.newly_detected_in_question = q_det
+    state.privacy_review_status.newly_masked_in_question = q_mask
+    state.privacy_review_status.uncertain_in_question = q_unc if q_det is not None else None
+    state.privacy_review_status.total_entities_detected = int(q_det or 0)
+    state.privacy_review_status.total_entities_masked = int(q_mask or 0) + chunk_extra
+    state.privacy_review_status.uncertain_detections = q_unc
     state.privacy_review_status.external_payload_prepared = True
     state.privacy_review_status.external_payload_sha256 = prep.payload_sha256
     state.privacy_review_status.human_approval_granted = False

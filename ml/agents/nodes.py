@@ -278,6 +278,7 @@ def make_graph_nodes(
                 rt.approval_expires_at_monotonic = adk_prep.expires_at_monotonic
                 rt.agent_state.privacy_review_status.pii_inspected = True
                 rt.agent_state.privacy_review_status.pii_masked = True
+                rt.agent_state.privacy_review_status.privacy_scope = "adk_intent_only"
                 rt.agent_state.privacy_review_status.external_payload_prepared = True
                 rt.agent_state.privacy_review_status.external_payload_sha256 = adk_prep.payload_sha256
                 rt.agent_state.privacy_review_status.human_approval_granted = False

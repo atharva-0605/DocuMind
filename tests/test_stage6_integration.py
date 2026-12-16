@@ -9,7 +9,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import fitz
+import pymupdf as fitz
 import httpx
 import pytest
 from dotenv import load_dotenv

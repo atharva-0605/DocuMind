@@ -583,11 +583,12 @@ def test_agent_page_explicit_options_and_reporting_accuracy() -> None:
     assert "max_attempts" not in text
     assert "Routing Mode" not in text
     assert len(at.dataframe) == 1
-    assert len(EXPLICIT_AGENT_WORKFLOWS) == 4
-    explicit_sel = [sb for sb in at.selectbox if sb.key == "agent_explicit_intent"]
-    assert len(explicit_sel) == 1
-    assert list(explicit_sel[0].options) == [w[1] for w in EXPLICIT_AGENT_WORKFLOWS]
-    assert explicit_sel[0].value == "combined_document_analysis"
+    assert len(EXPLICIT_AGENT_WORKFLOWS) == 1
+    assert EXPLICIT_AGENT_WORKFLOWS[0][0] == "combined_document_analysis"
+    route_radios = [r for r in at.radio if r.key == "agent_route_mode"]
+    assert len(route_radios) == 1
+    assert list(route_radios[0].options) == ["Natural Language Request", "Combined Document Analysis"]
+    assert route_radios[0].value == "Combined Document Analysis"
     expander_labels = [e.label for e in at.expander]
     assert not any("Raw" in lbl or "Technical Quality" in lbl for lbl in expander_labels)
 

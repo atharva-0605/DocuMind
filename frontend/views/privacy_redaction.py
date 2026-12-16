@@ -260,7 +260,7 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
         b_prep, b_clr = st.columns([1.4, 1.0])
         with b_prep:
             if st.button(
-                "Prepare & Localize PII",
+                "Detect Sensitive Information",
                 key="redaction_prepare_btn",
                 type="primary",
                 width="stretch",
@@ -358,7 +358,9 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                 for idx_r, reg in enumerate(page_regions, start=1):
                     rid = str(reg["region_id"])
                     prefix = "Manual" if reg.get("source") == "manual" else "Region"
-                    lbl = f"{prefix} {idx_r} — {reg.get('entity_category')}"
+                    cat_raw = str(reg.get("entity_category") or "Sensitive Item")
+                    cat_disp = "Manual Redaction" if cat_raw == "MANUAL_REDACTED" else cat_raw
+                    lbl = f"{prefix} {idx_r} — {cat_disp}"
                     c_chk, c_del = st.columns([4.2, 1.0])
                     with c_chk:
                         checked = st.checkbox(
@@ -399,7 +401,7 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
             render_empty_state(
                 title="No Document Prepared for Redaction",
                 description=(
-                    "Upload a PDF, PNG, JPG, or TIFF file on the left and click Prepare & Localize PII "
+                    "Upload a PDF, PNG, JPG, or TIFF file on the left and click Detect Sensitive Information "
                     "to review detected bounding boxes, draw manual regions directly on the preview, and download."
                 ),
                 icon="shield-check",
@@ -448,16 +450,13 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                 st.session_state["redaction_page"] = cur_page + 1
                 st.rerun()
 
-        d_tog, d_hint = st.columns([1.05, 1.55], vertical_alignment="center")
-        with d_tog:
-            draw_enabled = st.checkbox(
-                "Enable Manual Redaction Drawing Mode",
-                value=bool(st.session_state.get("redaction_draw_mode", True)),
-                key="redaction_draw_mode_chk",
-            )
-            st.session_state["redaction_draw_mode"] = bool(draw_enabled)
-        with d_hint:
-            st.caption("Click and drag over any sensitive information that was missed by automatic detection.")
+        draw_enabled = st.checkbox(
+            "Enable Manual Redaction Drawing",
+            value=bool(st.session_state.get("redaction_draw_mode", True)),
+            key="redaction_draw_mode_chk",
+        )
+        st.session_state["redaction_draw_mode"] = bool(draw_enabled)
+        st.caption("Click and drag over any sensitive information that was missed by automatic detection.")
 
         tok = require_token()
         ok_orig, orig_png, err_orig = api_client().fetch_redaction_preview(
@@ -516,6 +515,7 @@ def render_document_redaction_workspace(snapshot: BackendReadinessSnapshot, pii_
                 draw_cat = st.selectbox(
                     "Entity Category",
                     options=list(_MANUAL_CATEGORY_OPTIONS),
+                    format_func=lambda k: "Manual Redaction" if k == "MANUAL_REDACTED" else k,
                     index=0,
                     key="redaction_draw_cat",
                 )

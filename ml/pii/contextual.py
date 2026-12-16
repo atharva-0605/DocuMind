@@ -151,6 +151,26 @@ _RECEIPT_OR_FORM_TITLE_RE = re.compile(
     r"^\s*(?:fee\s+receipt|official\s+receipt|payment\s+receipt|receipt|invoice)\b",
     re.IGNORECASE | re.MULTILINE,
 )
+_AADHAAR_LABEL_12_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:aadhaar|aadhar|uidai|uid\s*(?:no\.?|number|#)?|ekyc|e-kyc)"
+    r"(?:\s+(?:no\.?|number|id|#))?"
+    r"[\s:=#-]{0,10}"
+    r"(?P<num>\d{4}[\s-]\d{4}[\s-]\d{4}|\d{12})(?![\dA-Za-z])",
+    re.IGNORECASE,
+)
+_PERSON_FIELD_LABEL_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "aadhaar", "aadhar", "uidai", "uid", "pan", "passport", "address", "email",
+        "phone", "mobile", "contact", "dob", "student", "employee", "applicant",
+        "candidate", "customer", "client", "beneficiary", "account", "bank", "holder",
+        "name", "number", "no", "id", "card", "details", "father", "mother", "guardian",
+    }
+)
+_PERSON_RIGHT_FIELD_PUNCT_RE = re.compile(
+    r"^\s*(?:(?:no\.?|number|id|code|card|details)\b\s*)?[:=\-#]",
+    re.IGNORECASE,
+)
 
 
 def _segment_bounds(text: str, pos: int) -> tuple[int, int]:
@@ -292,6 +312,28 @@ def detect_contextual_field_entities(text: str) -> list[dict[str, Any]]:
             }
         )
 
+    # 3. Unverified 12-digit Aadhaar-like numbers explicitly labeled with Aadhaar/UIDAI/UID context.
+    # Preserves strict Verhoeff validation for verified AADHAAR subtype while shielding unverified
+    # 12-digit inputs conservatively as review-required ID_NUMBER (never CREDIT_CARD or partial digits).
+    from ml.pii.hybrid import verhoeff_is_valid
+
+    for m in _AADHAAR_LABEL_12_RE.finditer(text):
+        raw_num = m.group("num")
+        digits = re.sub(r"\D", "", raw_num)
+        if verhoeff_is_valid(digits):
+            continue
+        spans.append(
+            {
+                "label": "ID_NUMBER",
+                "subtype": None,
+                "start": m.start("num"),
+                "end": m.end("num"),
+                "detection_method": "contextual_aadhaar_unverified",
+                "confidence": 0.65,
+                "review_required": True,
+            }
+        )
+
     return spans
 
 
@@ -332,6 +374,23 @@ def apply_conservative_person_fp_filter(
         # 1. Explicit government/scholarship scheme cue (e.g. Scheme-..., ... Yojana, ... Scholarship)
         if _SCHEME_LEFT_ATTACHED_RE.search(left_near) or _SCHEME_CUE_RE.search(sub) or _SCHEME_CUE_RE.search(right_near):
             notes.append("suppressed_scheme_or_scholarship_phrase")
+            continue
+
+        # 1b. Document field-label keyword mistakenly tagged as PERSON (e.g. 'Aadhaar Number:', 'PAN:')
+        w_st = st
+        while w_st > seg_start and text[w_st - 1].isalpha():
+            w_st -= 1
+        w_en = en
+        while w_en < seg_end and text[w_en].isalpha():
+            w_en += 1
+        full_word_tokens = [
+            re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", w).lower()
+            for w in text[w_st:w_en].split()
+        ]
+        full_word_tokens = [w for w in full_word_tokens if w]
+        eff_right_near = text[w_en : min(seg_end, w_en + 28)]
+        if full_word_tokens and all(w in _PERSON_FIELD_LABEL_STOP_WORDS for w in full_word_tokens) and _PERSON_RIGHT_FIELD_PUNCT_RE.match(eff_right_near):
+            notes.append("suppressed_field_label_keyword")
             continue
 
         # 2. Institutional / organization / bank header line (e.g. ... COLLEGE OF ENGINEERING, Bank Name: ...)

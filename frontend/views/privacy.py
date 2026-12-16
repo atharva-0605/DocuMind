@@ -190,7 +190,7 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
                 else:
                     handle_api_error(res, title="PII Masking Failed")
         if st.button(
-            "Detect PII Metadata Only",
+            "Detect Sensitive Information Only",
             key="privacy_detect_btn",
             type="secondary",
             width="stretch",
@@ -203,7 +203,7 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
                 st.session_state["pii_detect_result"] = None
                 st.session_state["pii_mask_result"] = None
                 st.session_state["pii_process_result"] = None
-                with st.spinner("Scanning text for PII entities (metadata only)..."):
+                with st.spinner("Scanning text for sensitive information..."):
                     res = api_client().detect_pii(
                         auth_token=require_token(),
                         text=text_val,
@@ -221,6 +221,7 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
                     st.rerun()
                 else:
                     handle_api_error(res, title="PII Detection Failed")
+        st.caption("Detection-only mode identifies sensitive items without modifying the original text.")
 
         if st.button(
             "Extract, Classify & Mask Uploaded Document",
@@ -248,12 +249,13 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
                         include_indian_pii=include_indian,
                         detection_profile=eff_profile,
                         use_neural_fallback=use_neural_only,
+                        include_extracted_text=True,
                     )
                 if res.ok:
                     st.session_state["pii_process_result"] = res.data
                     st.session_state["pii_mask_result"] = None
                     st.session_state["pii_detect_result"] = None
-                    st.session_state["pii_last_input_text"] = ""
+                    st.session_state["pii_last_input_text"] = str(res.data.get("extracted_text") or "")
                     invalidate_dashboard_cache()
                     st.rerun()
                 else:
@@ -370,54 +372,93 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
                 req_tag = str(
                     (proc_res or mask_res or det_res or {}).get("request_id") or "active"
                 )[:16]
-                if last_src:
-                    view_mode = st.segmented_control(
-                        "Comparison View Layout",
-                        options=["Side-by-Side", "Full-Width Stacked"],
-                        default="Side-by-Side",
-                        key=f"privacy_cmp_layout_{req_tag}",
+                if proc_res:
+                    orig_label = "Original Extracted Text"
+                    masked_label = "Masked Document Text"
+                    cmp_options = [
+                        "Side-by-Side",
+                        "Full-Width Stacked",
+                        "Original Extracted Text",
+                        "Masked Document Text",
+                    ]
+                else:
+                    orig_label = "Original Working Text"
+                    masked_label = "Masked Output Text"
+                    cmp_options = [
+                        "Side-by-Side",
+                        "Full-Width Stacked",
+                        "Original Working Text",
+                        "Masked Output Text",
+                    ]
+                orig_display = (
+                    last_src
+                    if last_src
+                    else "(Original extracted text is transient and not available for this response.)"
+                )
+                masked_display = (
+                    masked_text
+                    if masked_text is not None
+                    else "(Detection-only scan; run Mask Sensitive Text to generate masked output.)"
+                )
+                if last_src or masked_text is not None:
+                    view_mode = (
+                        st.segmented_control(
+                            "Comparison View Layout",
+                            options=cmp_options,
+                            default="Side-by-Side" if last_src else masked_label,
+                            key=f"privacy_cmp_layout_{req_tag}",
+                        )
+                        or ("Side-by-Side" if last_src else masked_label)
                     )
                     if view_mode == "Full-Width Stacked":
                         st.text_area(
-                            "Original Working Text",
-                            value=last_src,
+                            orig_label,
+                            value=orig_display,
                             height=150,
                             disabled=True,
                             key=f"privacy_orig_preview_{req_tag}",
                         )
                         st.text_area(
-                            "Masked Output Text",
-                            value=masked_text if masked_text is not None else "(Detect-only scan; run Mask Sensitive Text to generate redacted output.)",
+                            masked_label,
+                            value=masked_display,
                             height=150,
                             disabled=True,
                             key=f"privacy_masked_preview_{req_tag}",
+                        )
+                    elif view_mode == orig_label:
+                        st.text_area(
+                            orig_label,
+                            value=orig_display,
+                            height=210,
+                            disabled=True,
+                            key=f"privacy_orig_only_preview_{req_tag}",
+                        )
+                    elif view_mode == masked_label:
+                        st.text_area(
+                            masked_label,
+                            value=masked_display,
+                            height=210,
+                            disabled=True,
+                            key=f"privacy_masked_doc_preview_{req_tag}",
                         )
                     else:
                         c_orig, c_mask = st.columns(2)
                         with c_orig:
                             st.text_area(
-                                "Original Working Text",
-                                value=last_src,
+                                orig_label,
+                                value=orig_display,
                                 height=180,
                                 disabled=True,
                                 key=f"privacy_orig_preview_{req_tag}",
                             )
                         with c_mask:
                             st.text_area(
-                                "Masked Output Text",
-                                value=masked_text if masked_text is not None else "(Detect-only scan; run Mask Sensitive Text to generate redacted output.)",
+                                masked_label,
+                                value=masked_display,
                                 height=180,
                                 disabled=True,
                                 key=f"privacy_masked_preview_{req_tag}",
                             )
-                elif masked_text is not None:
-                    st.text_area(
-                        "Masked Document Text",
-                        value=masked_text,
-                        height=200,
-                        disabled=True,
-                        key=f"privacy_masked_doc_preview_{req_tag}",
-                    )
 
                 if masked_text is not None:
                     with st.expander("Copyable Masked Text Block", expanded=False):
@@ -434,11 +475,11 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
 
             with tab_hi:
                 last_src = st.session_state.get("pii_last_input_text") or ""
-                if det_res and last_src:
-                    st.caption("Original input with detected PII span offsets highlighted safely (HTML-escaped):")
+                if last_src and entities_meta:
+                    st.caption("Original text with detected sensitive item positions highlighted safely:")
                     st.markdown(build_highlighted_pii_html(last_src, entities_meta, use_masked_offsets=False), unsafe_allow_html=True)
                 elif masked_text is not None:
-                    st.caption("Masked output with replacement offsets highlighted safely (HTML-escaped):")
+                    st.caption("Masked output with replacement offsets highlighted safely:")
                     st.markdown(build_highlighted_pii_html(masked_text, entities_meta, use_masked_offsets=True), unsafe_allow_html=True)
                 else:
                     render_empty_state(
@@ -448,11 +489,30 @@ def render_privacy_view(snapshot: BackendReadinessSnapshot) -> None:
                     )
 
             with tab_chart:
-                merged_counts = dict(counts)
-                for k, v in indian_counts.items():
-                    if v > 0 and k not in merged_counts:
-                        merged_counts[k] = v
-                render_pii_breakdown_chart(merged_counts)
+                chart_counts: dict[str, int] = {}
+                for ent in entities_meta:
+                    etype = str(
+                        ent.get("subtype")
+                        or ent.get("label")
+                        or ent.get("entity_type")
+                        or ent.get("category")
+                        or "UNKNOWN"
+                    )
+                    chart_counts[etype] = chart_counts.get(etype, 0) + 1
+                if not chart_counts:
+                    reconciled_counts = dict(counts)
+                    sub_id_total = sum(int(indian_counts.get(k, 0)) for k in ("AADHAAR", "PAN"))
+                    if sub_id_total > 0 and "ID_NUMBER" in reconciled_counts:
+                        rem_id = int(reconciled_counts["ID_NUMBER"]) - sub_id_total
+                        if rem_id > 0:
+                            reconciled_counts["ID_NUMBER"] = rem_id
+                        else:
+                            reconciled_counts.pop("ID_NUMBER", None)
+                    for k, v in indian_counts.items():
+                        if v > 0:
+                            reconciled_counts[k] = v
+                    chart_counts = reconciled_counts
+                render_pii_breakdown_chart(chart_counts)
         else:
             render_empty_state(
                 title="No PII Scan Results Loaded",

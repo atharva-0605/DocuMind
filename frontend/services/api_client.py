@@ -388,6 +388,7 @@ class DocuSafeAPIClient:
         include_indian_pii: bool = True,
         detection_profile: str = "hybrid_document_aware",
         use_neural_fallback: bool = False,
+        include_extracted_text: bool = False,
     ) -> APIResult:
         form: dict[str, str] = {
             "mode": mode,
@@ -396,6 +397,8 @@ class DocuSafeAPIClient:
             "detection_profile": detection_profile,
             "use_neural_fallback": "true" if use_neural_fallback else "false",
         }
+        if include_extracted_text:
+            form["include_extracted_text"] = "true"
         if categories:
             form["categories"] = ",".join(categories)
         return self._post_multipart(

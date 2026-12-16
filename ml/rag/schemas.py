@@ -267,6 +267,11 @@ class PreparedRAGAnswerRequest(BaseModel):
     created_at_monotonic: float
     expires_at_monotonic: float
     privacy_warnings: list[str] = Field(default_factory=list)
+    question_detected_entities: int | None = None
+    question_masked_entities: int | None = None
+    question_uncertain_detections: int = 0
+    chunk_additional_redactions: int = 0
+    retrieved_chunks_count: int = 0
     review_required: Literal[True] = True
     production_approved: Literal[False] = False
 

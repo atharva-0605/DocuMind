@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import streamlit as st
 
 from frontend.components import (
@@ -82,16 +84,19 @@ for _k, _lbl, _ in EXPLICIT_AGENT_WORKFLOWS:
 _TOOL_ACTION_LABELS: dict[str, str] = {
     "adk_interpret_intent": "Interpreted request with AI",
     "classify_document": "Classified document category",
-    "detect_pii": "Scanned for personal information",
+    "detect_pii": "Scanned document for personal information",
     "mask_pii": "Masked sensitive information",
     "prepare_document_analysis": "Prepared privacy-checked text for review",
+    "validate_document": "Verified document arithmetic and dates",
     "authorize_checkpoint_a": "Approved document analysis",
-    "extract_and_validate": "Extracted information & verified consistency",
+    "extract_and_validate": "Extracted information & checked consistency",
     "authorize_checkpoint_b": "Approved AI summary",
     "generate_summary": "Generated AI summary",
     "index_document": "Saved document to library",
     "search_documents": "Searched saved documents",
-    "prepare_rag_qa": "Retrieved document excerpts for review",
+    "list_documents": "Checked saved documents in your library",
+    "prepare_document_qa": "Searched saved documents & prepared excerpts for review",
+    "prepare_rag_qa": "Searched saved documents & prepared excerpts for review",
     "authorize_rag_qa": "Approved & answered document question",
 }
 
@@ -108,9 +113,104 @@ _AGENT_STATUS_LABELS: dict[str, str] = {
     "failed": "Failed",
 }
 
+_TERMINAL_WF_STATUSES: frozenset[str] = frozenset(
+    {"completed", "partial_success", "rejected", "cancelled", "expired", "failed", "clarification_required"}
+)
+
+_NL_COMBINED_RE = re.compile(r"\b(?:combined|full\s+analysis|end[-\s]*to[-\s]*end|complete\s+analysis|summar(?:y|ize))\b", re.IGNORECASE)
+_NL_QA_RE = re.compile(r"\b(?:question|answer|ask|q&a|qa|according\s+to|explain|cite|citations)\b|\?", re.IGNORECASE)
+_NL_SEARCH_RE = re.compile(r"\b(?:search|find|lookup|retrieve|similar\s+chunks?|library)\b", re.IGNORECASE)
+_NL_INDEX_RE = re.compile(r"\b(?:index|ingest|save\s+to\s+(?:library|pgvector|postgres|vector))\b", re.IGNORECASE)
+_NL_ANALYZE_RE = re.compile(r"\b(?:analy[sz]e|extract|validate|verify\s+arithmetic)\b", re.IGNORECASE)
+_NL_MASK_RE = re.compile(r"\b(?:mask|redact|anonymi[sz]e|scrub)\b", re.IGNORECASE)
+_NL_INSPECT_RE = re.compile(r"\b(?:pii|sensitive|personal\s+info|privacy\s+(?:inspect|scan|check|detect))\b", re.IGNORECASE)
+_NL_CLASSIFY_RE = re.compile(r"\b(?:classify|classification|categor(?:y|ize)|what\s+type\s+of\s+doc)\b", re.IGNORECASE)
+
+
+def _infer_nl_ui_profile(nl_text: str) -> str:
+    """Lightweight UI hint to display only controls relevant to the user's natural language request."""
+    req = (nl_text or "").strip()
+    if not req:
+        return "unspecified"
+    if _NL_COMBINED_RE.search(req):
+        return "combined"
+    hits: set[str] = set()
+    if _NL_INDEX_RE.search(req):
+        hits.add("index")
+    if _NL_QA_RE.search(req) or _NL_SEARCH_RE.search(req):
+        hits.add("qa_search")
+    if _NL_ANALYZE_RE.search(req):
+        hits.add("analysis")
+    if _NL_MASK_RE.search(req):
+        hits.add("privacy_mask")
+    elif _NL_INSPECT_RE.search(req):
+        hits.add("privacy_inspect")
+    if _NL_CLASSIFY_RE.search(req):
+        hits.add("classify")
+    if len(hits) == 1:
+        return next(iter(hits))
+    if "analysis" in hits:
+        return "combined" if "summary" in req.lower() else "analysis"
+    return "unspecified"
+
 
 def _humanize_tool_actions(tools: list[str]) -> list[str]:
     return [_TOOL_ACTION_LABELS.get(t, str(t).replace("_", " ").title()) for t in tools]
+
+
+def _agent_progress_tone(status: str) -> str:
+    if status == "completed":
+        return "success"
+    if status == "failed":
+        return "error"
+    if status in ("awaiting_approval", "clarification_required", "partial_success", "expired"):
+        return "warning"
+    if status in ("cancelled", "rejected"):
+        return "neutral"
+    return "primary"
+
+
+def _build_readable_agent_preview(gate: str, rev: dict, raw_preview: str) -> str:
+    """Format a plain, readable preview for HITL checkpoints while reserving technical fields for Exact Request Details."""
+    raw = str(raw_preview or "").strip()
+    if not raw:
+        return ""
+    if gate == "adk_intent_interpretation":
+        for line in raw.splitlines():
+            if line.startswith("SANITIZED_USER_REQUEST:"):
+                req_txt = line.split(":", 1)[1].strip()
+                if req_txt:
+                    return f"Task Instruction:\n{req_txt}"
+    elif gate == "stage4_rag_qa":
+        question_txt = ""
+        ctx_txt = ""
+        if "QUESTION:\n" in raw and "\n\nRETRIEVED_CONTEXT:" in raw:
+            question_txt = raw.split("QUESTION:\n", 1)[1].split("\n\nRETRIEVED_CONTEXT:", 1)[0].strip()
+            ctx_raw = raw.split("\n\nRETRIEVED_CONTEXT:", 1)[1].strip()
+            cleaned_blocks: list[str] = []
+            for block in ctx_raw.split("\n\n"):
+                lines = block.splitlines()
+                if lines and lines[0].startswith("[Chunk "):
+                    page_m = re.search(r"page=([^|\]]+)", lines[0])
+                    page_lbl = f" (Page {page_m.group(1).strip()})" if (page_m and page_m.group(1).strip() != "n/a") else ""
+                    body = "\n".join(lines[1:]).strip()
+                    if body:
+                        cleaned_blocks.append(f"Excerpt {len(cleaned_blocks) + 1}{page_lbl}:\n{body}")
+                elif block.strip():
+                    cleaned_blocks.append(block.strip())
+            ctx_txt = "\n\n".join(cleaned_blocks)
+        parts = []
+        if question_txt:
+            parts.append(f"Question:\n{question_txt}")
+        if ctx_txt:
+            parts.append(f"Relevant Document Content:\n{ctx_txt}")
+        if parts:
+            return "\n\n".join(parts)
+    if raw.startswith("OPERATION:"):
+        _, _, rest = raw.partition("\n")
+        if rest.strip():
+            return rest.strip()
+    return raw
 
 
 def _humanize_error_text(raw: str) -> str:
@@ -122,200 +222,243 @@ def _humanize_error_text(raw: str) -> str:
         return "AI service rate limit reached. Please wait briefly and try again."
     if "timeout" in low or "timed out" in low:
         return "The AI service took too long to respond. Any completed local checks were preserved."
-    if "disabled" in low or "api key" in low or "genai" in low and "unavailable" in low:
+    if "disabled" in low or "api key" in low or ("genai" in low and "unavailable" in low):
         return "External AI service is currently disabled or unconfigured. Local checks remain available."
     return txt
 
 
 def _build_agent_timeline(wf: dict | None) -> tuple[list[dict[str, str]], int, str]:
-    """Derive human-readable task timeline and progress strictly from backend state."""
+    """Derive accurate, task-specific timeline and progress from backend state (no stale running states)."""
     if not wf:
         return (
             [
-                {"title": "Understand Task", "detail": "Identifies the selected task or interprets your request.", "status": "pending"},
-                {"title": "Classification & Privacy Protection", "detail": "Runs local category detection and PII masking first.", "status": "pending"},
-                {"title": "Review & Approval Before AI", "detail": "Lets you inspect and approve text before external AI runs.", "status": "pending"},
-                {"title": "Extract & Verify / Answer", "detail": "Produces structured results, validation checks, or citations.", "status": "pending"},
-                {"title": "Review & Generate AI Summary", "detail": "Optional second approval when generating an executive summary.", "status": "pending"},
+                {"title": "Understand Task", "detail": "Starts Combined Document Analysis or reads your instructions.", "status": "pending"},
+                {"title": "Run Local Checks", "detail": "Performs document classification, privacy checks, or library search locally.", "status": "pending"},
+                {"title": "Review & Approve Before AI", "detail": "Pauses for your approval before sharing any masked text with external AI.", "status": "pending"},
+                {"title": "Deliver Final Results", "detail": "Shows structured fields, validation checks, masked text, or citations.", "status": "pending"},
             ],
             0,
-            "Ready — Choose a task or write instructions to begin",
+            "Ready — Choose Combined Document Analysis or describe a task",
         )
 
     status = str(wf.get("status", ""))
+    is_terminal = status in _TERMINAL_WF_STATUSES
     tools = list(wf.get("executed_tools") or [])
     intent = str(wf.get("detected_intent") or "")
     intent_human = _TASK_LABELS.get(intent, intent.replace("_", " ").title() or "Pending")
     pend = wf.get("pending_approval")
     gate_name = str(pend.get("gate_type", "")) if isinstance(pend, dict) else ""
 
-    # 1. Task understanding step
-    if status == "awaiting_approval" and gate_name == "adk_intent_interpretation":
-        intent_step_status = "awaiting_approval"
-    elif status == "clarification_required":
-        intent_step_status = "partial"
-    elif intent:
-        intent_step_status = "completed"
-    elif status in ("cancelled", "expired", "failed"):
-        intent_step_status = status
-    else:
-        intent_step_status = "running"
+    def _unreached_status() -> str:
+        if status == "cancelled":
+            return "cancelled"
+        if status == "expired":
+            return "expired"
+        if status == "failed":
+            return "failed"
+        if is_terminal:
+            return "skipped"
+        return "pending"
 
-    # 2. Local preparation / tools step
-    local_tools_done = any(
-        t in tools
-        for t in ("classify_document", "detect_pii", "mask_pii", "prepare_document_analysis", "index_document", "search_documents", "prepare_rag_qa")
-    )
-    if local_tools_done or wf.get("classification_result") or wf.get("pii_result"):
-        local_step_status = "completed"
-    elif status in ("cancelled", "expired", "failed"):
-        local_step_status = "skipped" if status == "cancelled" else status
-    elif status == "clarification_required" or gate_name == "adk_intent_interpretation":
-        local_step_status = "pending" if gate_name == "adk_intent_interpretation" else "skipped"
-    else:
-        local_step_status = "running"
+    # Case 0: Still at ADK intent approval or unresolved clarification
+    if (status == "awaiting_approval" and gate_name == "adk_intent_interpretation") or (not intent and status == "clarification_required"):
+        step1_st = "awaiting_approval" if status == "awaiting_approval" else "partial"
+        step2_st = "pending" if status == "awaiting_approval" else "skipped"
+        steps = [
+            {
+                "title": "Understand Request",
+                "detail": "Waiting for your approval to interpret instructions." if status == "awaiting_approval" else "More detail is needed to match a task.",
+                "status": step1_st,
+            },
+            {
+                "title": "Execute Matching Document Actions",
+                "detail": "Runs automatically after task routing is confirmed.",
+                "status": step2_st,
+            },
+        ]
+        pct = 35 if status == "awaiting_approval" else 40
+        lbl = _AGENT_STATUS_LABELS.get(status, status.replace("_", " ").title())
+        return steps, pct, lbl
 
-    # 3. Primary HITL approval checkpoint (Analysis / Category / Q&A)
-    local_only_intent = intent in (
-        "document_classification",
-        "privacy_inspection_and_masking",
-        "privacy_inspection",
-        "privacy_masking",
-        "document_indexing",
-        "document_search",
-    )
-    if status == "awaiting_approval" and gate_name in ("stage3_checkpoint_a", "stage3_classification_confirmation", "stage4_rag_qa"):
-        gate_a_status = "awaiting_approval"
-    elif "authorize_checkpoint_a" in tools or "authorize_rag_qa" in tools or wf.get("extraction_result") is not None or wf.get("qa_result") is not None or gate_name == "stage3_checkpoint_b":
-        gate_a_status = "completed"
-    elif local_only_intent and status in ("completed", "partial_success"):
-        gate_a_status = "skipped"
-    elif status == "partial_success":
-        gate_a_status = "partial"
-    elif status in ("clarification_required", "cancelled", "rejected"):
-        gate_a_status = "skipped"
-    elif status in ("expired", "failed"):
-        gate_a_status = status
-    else:
-        gate_a_status = "pending"
+    intent_step_status = "completed" if intent else ("failed" if status == "failed" else _unreached_status())
 
-    # 4. Extraction & Validation / Q&A execution step
-    has_primary_ai_out = wf.get("extraction_result") is not None or wf.get("validation_result") is not None or wf.get("qa_result") is not None
-    if ("extract_and_validate" in tools or "authorize_rag_qa" in tools) and has_primary_ai_out:
-        ext_res = wf.get("extraction_result") or {}
-        if str(ext_res.get("extraction_status", "")).startswith("failed"):
-            exec_step_status = "failed"
+    # Task-specific timelines for non-analysis tasks
+    if intent == "document_classification":
+        cls_done = "classify_document" in tools or isinstance(wf.get("classification_result"), dict)
+        cls_st = "completed" if cls_done else ("failed" if status == "failed" else ("running" if not is_terminal else _unreached_status()))
+        steps = [
+            {"title": "Confirm Task", "detail": f"Task: {intent_human}", "status": intent_step_status},
+            {"title": "Classify Document Category", "detail": "Predicts category locally and checks confidence.", "status": cls_st},
+        ]
+    elif intent in ("privacy_inspection", "privacy_masking", "privacy_inspection_and_masking"):
+        det_done = "detect_pii" in tools or "mask_pii" in tools or isinstance(wf.get("pii_result"), dict)
+        det_st = "completed" if det_done else ("failed" if status == "failed" else ("running" if not is_terminal else _unreached_status()))
+        steps = [
+            {"title": "Confirm Task", "detail": f"Task: {intent_human}", "status": intent_step_status},
+            {"title": "Scan for Sensitive Information", "detail": "Detects personal and financial identifiers locally.", "status": det_st},
+        ]
+        if intent in ("privacy_masking", "privacy_inspection_and_masking"):
+            mask_done = "mask_pii" in tools or (isinstance(wf.get("pii_result"), dict) and "masked_text" in wf["pii_result"])
+            mask_st = "completed" if mask_done else ("failed" if status == "failed" else ("running" if not is_terminal else _unreached_status()))
+            steps.append({"title": "Mask Sensitive Information", "detail": "Applies selected privacy masking style locally.", "status": mask_st})
+    elif intent == "document_indexing":
+        prep_done = "classify_document" in tools or "mask_pii" in tools
+        idx_done = "index_document" in tools or isinstance(wf.get("indexing_result"), dict)
+        steps = [
+            {"title": "Confirm Task", "detail": f"Task: {intent_human}", "status": intent_step_status},
+            {
+                "title": "Classify & Mask Document",
+                "detail": "Identifies category and protects sensitive details locally.",
+                "status": "completed" if prep_done else ("running" if not is_terminal else _unreached_status()),
+            },
+            {
+                "title": "Save to Document Library",
+                "detail": "Stores masked document sections for future search and Q&A.",
+                "status": "completed" if idx_done else ("failed" if status == "failed" else ("running" if not is_terminal else _unreached_status())),
+            },
+        ]
+    elif intent == "document_search":
+        srch_done = "search_documents" in tools or isinstance(wf.get("search_result"), dict)
+        steps = [
+            {"title": "Confirm Task", "detail": f"Task: {intent_human}", "status": intent_step_status},
+            {
+                "title": "Search Saved Documents",
+                "detail": "Finds matching privacy-masked excerpts in your library.",
+                "status": "completed" if srch_done else ("failed" if status == "failed" else ("running" if not is_terminal else _unreached_status())),
+            },
+        ]
+    elif intent == "grounded_question_answering":
+        qa_prep_done = (
+            "prepare_document_qa" in tools
+            or "prepare_rag_qa" in tools
+            or gate_name == "stage4_rag_qa"
+            or isinstance(wf.get("qa_result"), dict)
+        )
+        qa_prep_st = "completed" if qa_prep_done else ("failed" if status == "failed" else ("running" if not is_terminal else _unreached_status()))
+        if status == "awaiting_approval" and gate_name == "stage4_rag_qa":
+            qa_gate_st = "awaiting_approval"
+        elif "authorize_rag_qa" in tools:
+            qa_gate_st = "completed"
+        elif status in ("partial_success", "rejected"):
+            qa_gate_st = "skipped"
         else:
-            exec_step_status = "completed"
-    elif status == "failed":
-        exec_step_status = "failed"
-    elif local_only_intent and status == "completed":
-        exec_step_status = "skipped"
-    elif status in ("partial_success", "clarification_required", "rejected", "cancelled"):
-        exec_step_status = "skipped"
-    elif status == "expired":
-        exec_step_status = "expired"
-    else:
-        exec_step_status = "pending"
+            qa_gate_st = _unreached_status()
 
-    # 5 & 6. Checkpoint B + Summary generation tracking
-    summary_flow_relevant = (
-        gate_name == "stage3_checkpoint_b"
-        or "authorize_checkpoint_b" in tools
-        or "generate_summary" in tools
-        or wf.get("summary_result") is not None
-        or intent == "combined_document_analysis"
-    )
-    steps = [
-        {"title": "Select & Confirm Task", "detail": f"Task: {intent_human}", "status": intent_step_status},
-        {"title": "Classification & Privacy Protection", "detail": "Runs local document detection and sensitive-data masking.", "status": local_step_status},
-        {
-            "title": "Review & Approve Before AI",
-            "detail": (
-                "Waiting for your approval to share masked content."
-                if gate_a_status == "awaiting_approval"
-                else ("Not needed for local-only tasks." if gate_a_status == "skipped" else f"Status: {gate_a_status.replace('_', ' ').title()}")
-            ),
-            "status": gate_a_status,
-        },
-        {
-            "title": "Extract Details & Check Consistency" if intent != "grounded_question_answering" else "Generate Grounded Answer",
-            "detail": "Structured fields & validation" if intent != "grounded_question_answering" else "Citation-verified answer",
-            "status": exec_step_status,
-        },
-    ]
-
-    if summary_flow_relevant:
-        sum_res = wf.get("summary_result")
-        if status == "awaiting_approval" and gate_name == "stage3_checkpoint_b":
-            cp_b_status = "awaiting_approval"
-            gen_sum_status = "pending"
-        elif "authorize_checkpoint_b" in tools:
-            cp_b_status = "completed"
-            if isinstance(sum_res, dict) and sum_res.get("ai_summary") is not None:
-                gen_sum_status = "completed"
-            elif "generate_summary" in tools:
-                gen_sum_status = "completed"
-            elif status == "failed" or (isinstance(sum_res, dict) and sum_res.get("summarization_status") in ("unavailable", "failed")):
-                gen_sum_status = "failed"
-            else:
-                gen_sum_status = "partial"
-        elif isinstance(sum_res, dict) and sum_res.get("ai_summary") is not None:
-            cp_b_status = "completed"
-            gen_sum_status = "completed"
-        elif status in ("partial_success", "rejected", "cancelled", "clarification_required", "completed"):
-            cp_b_status = "skipped"
-            gen_sum_status = "skipped"
-        elif status == "expired":
-            cp_b_status = "expired"
-            gen_sum_status = "expired"
+        qa_res = wf.get("qa_result")
+        if "authorize_rag_qa" in tools and isinstance(qa_res, dict):
+            qa_exec_st = "failed" if qa_res.get("answer_status") == "unavailable" else "completed"
         elif status == "failed":
-            cp_b_status = "failed"
-            gen_sum_status = "failed"
+            qa_exec_st = "failed"
+        elif is_terminal:
+            qa_exec_st = "skipped"
         else:
-            cp_b_status = "pending"
-            gen_sum_status = "pending"
+            qa_exec_st = "pending"
 
-        steps.append(
+        steps = [
+            {"title": "Confirm Task", "detail": f"Task: {intent_human}", "status": intent_step_status},
+            {"title": "Search Library & Check Question Privacy", "detail": "Finds relevant saved excerpts and protects sensitive items in your question.", "status": qa_prep_st},
             {
-                "title": "Review & Approve AI Summary",
-                "detail": (
-                    "Waiting for your approval before summarizing."
-                    if cp_b_status == "awaiting_approval"
-                    else f"Summary approval: {cp_b_status.replace('_', ' ').title()}"
-                ),
-                "status": cp_b_status,
-            }
-        )
-        steps.append(
-            {
-                "title": "Generate AI Summary",
-                "detail": (
-                    "Summary generated successfully."
-                    if gen_sum_status == "completed"
-                    else (
-                        "AI summary unavailable or failed."
-                        if gen_sum_status == "failed"
-                        else f"Summary step: {gen_sum_status.replace('_', ' ').title()}"
-                    )
-                ),
-                "status": gen_sum_status,
-            }
-        )
+                "title": "Review & Approve AI Response",
+                "detail": "Waiting for your approval to share excerpts and question with AI." if qa_gate_st == "awaiting_approval" else f"Approval: {qa_gate_st.replace('_', ' ').title()}",
+                "status": qa_gate_st,
+            },
+            {"title": "Generate Grounded Answer", "detail": "Builds a citation-verified answer from your saved documents.", "status": qa_exec_st},
+        ]
+    else:
+        # Combined Document Analysis or Document Analysis & Validation
+        local_done = any(t in tools for t in ("classify_document", "detect_pii", "mask_pii", "prepare_document_analysis")) or bool(wf.get("classification_result") or wf.get("pii_result"))
+        local_st = "completed" if local_done else ("failed" if status == "failed" else ("running" if not is_terminal else _unreached_status()))
 
-    pct_map = {
-        "pending": 10,
-        "running": 35,
-        "awaiting_approval": 75 if gate_name == "stage3_checkpoint_b" else 55,
-        "clarification_required": 40,
-        "completed": 100,
-        "partial_success": 100,
-        "rejected": 100,
-        "cancelled": 100,
-        "expired": 100,
-        "failed": 100,
-    }
-    pct = pct_map.get(status, 40)
+        if status == "awaiting_approval" and gate_name in ("stage3_checkpoint_a", "stage3_classification_confirmation"):
+            gate_a_st = "awaiting_approval"
+        elif "authorize_checkpoint_a" in tools or wf.get("extraction_result") is not None or gate_name == "stage3_checkpoint_b":
+            gate_a_st = "completed"
+        elif status in ("partial_success", "rejected"):
+            gate_a_st = "partial"
+        else:
+            gate_a_st = _unreached_status()
+
+        ext_res = wf.get("extraction_result")
+        if ("extract_and_validate" in tools or ext_res is not None) and ext_res is not None:
+            ext_st = str((ext_res or {}).get("extraction_status", ""))
+            exec_st = "failed" if (ext_st.startswith("failed") or ext_st == "rejected_unsupported_evidence") else "completed"
+        elif status == "failed":
+            exec_st = "failed"
+        elif is_terminal:
+            exec_st = "skipped"
+        else:
+            exec_st = "pending"
+
+        steps = [
+            {"title": "Confirm Task", "detail": f"Task: {intent_human}", "status": intent_step_status},
+            {"title": "Classification & Privacy Protection", "detail": "Detects category and masks sensitive document text locally.", "status": local_st},
+            {
+                "title": "Review & Approve Document Analysis",
+                "detail": "Waiting for your approval before AI extraction." if gate_a_st == "awaiting_approval" else f"Approval: {gate_a_st.replace('_', ' ').title()}",
+                "status": gate_a_st,
+            },
+            {"title": "Extract Information & Check Consistency", "detail": "Extracts structured fields and validates totals and dates.", "status": exec_st},
+        ]
+
+        summary_flow_relevant = (
+            gate_name == "stage3_checkpoint_b"
+            or "authorize_checkpoint_b" in tools
+            or "generate_summary" in tools
+            or wf.get("summary_result") is not None
+        )
+        if summary_flow_relevant:
+            sum_res = wf.get("summary_result")
+            if status == "awaiting_approval" and gate_name == "stage3_checkpoint_b":
+                cp_b_st = "awaiting_approval"
+                gen_sum_st = "pending"
+            elif "authorize_checkpoint_b" in tools:
+                cp_b_st = "completed"
+                if isinstance(sum_res, dict) and sum_res.get("ai_summary") is not None:
+                    gen_sum_st = "completed"
+                elif isinstance(sum_res, dict) and sum_res.get("summarization_status") in ("unavailable", "failed"):
+                    gen_sum_st = "failed"
+                elif "generate_summary" in tools:
+                    gen_sum_st = "completed"
+                else:
+                    gen_sum_st = "partial"
+            elif isinstance(sum_res, dict) and sum_res.get("ai_summary") is not None:
+                cp_b_st = "completed"
+                gen_sum_st = "completed"
+            elif status in ("partial_success", "rejected", "cancelled", "clarification_required", "completed"):
+                cp_b_st = "skipped"
+                gen_sum_st = "skipped"
+            else:
+                cp_b_st = _unreached_status()
+                gen_sum_st = _unreached_status()
+
+            steps.append(
+                {
+                    "title": "Review & Approve AI Summary",
+                    "detail": "Waiting for your approval before summarizing." if cp_b_st == "awaiting_approval" else f"Summary approval: {cp_b_st.replace('_', ' ').title()}",
+                    "status": cp_b_st,
+                }
+            )
+            steps.append(
+                {
+                    "title": "Generate AI Summary",
+                    "detail": (
+                        "AI summary generated successfully."
+                        if gen_sum_st == "completed"
+                        else ("AI summary unavailable or failed." if gen_sum_st == "failed" else f"Summary step: {gen_sum_st.replace('_', ' ').title()}")
+                    ),
+                    "status": gen_sum_st,
+                }
+            )
+
+    if status in ("completed", "partial_success", "rejected", "cancelled", "expired", "failed"):
+        pct = 100
+    elif status == "clarification_required":
+        pct = 35
+    else:
+        weights = {"completed": 1.0, "awaiting_approval": 0.5, "running": 0.35, "partial": 0.75}
+        score = sum(weights.get(s["status"], 0.0) for s in steps)
+        pct = max(15, min(92, round((score / max(1, len(steps))) * 100)))
+
     lbl = _AGENT_STATUS_LABELS.get(status, status.replace("_", " ").title() or "In Progress")
     return steps, pct, lbl
 
@@ -358,87 +501,154 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
         wf = st.session_state.get("agent_workflow")
 
     if st.session_state.pop("_agent_switch_to_explicit", False):
-        st.session_state["agent_route_mode"] = "Explicit Operation Selection"
+        st.session_state["agent_route_mode"] = "Combined Document Analysis"
+
+    # Normalize any legacy persisted route mode string cleanly
+    cur_stored_mode = st.session_state.get("agent_route_mode")
+    if cur_stored_mode == "Explicit Operation Selection":
+        st.session_state["agent_route_mode"] = "Combined Document Analysis"
+    elif isinstance(cur_stored_mode, str) and cur_stored_mode.startswith("Natural Language Request ("):
+        st.session_state["agent_route_mode"] = "Natural Language Request"
 
     col_cfg, col_orch = st.columns([1.0, 1.1], gap="large")
 
     with col_cfg:
         st.markdown("#### Task Setup")
         route_mode = st.radio(
-            "How would you like to choose a task?",
-            options=["Natural Language Request", "Explicit Operation Selection"],
+            "Choose how to run a task",
+            options=["Natural Language Request", "Combined Document Analysis"],
             key="agent_route_mode",
         )
+        prev_mode = st.session_state.get("_agent_prev_route_mode")
+        if prev_mode is not None and prev_mode != route_mode:
+            st.session_state["agent_workflow"] = None
+            st.session_state["agent_review"] = None
+            st.session_state["agent_expired_msg"] = None
+            st.session_state["_agent_upload_nonce"] = int(st.session_state.get("_agent_upload_nonce", 0)) + 1
+            st.session_state["_agent_clear_inputs_on_rerun"] = True
+            st.session_state["_agent_prev_route_mode"] = route_mode
+            st.rerun()
+        st.session_state["_agent_prev_route_mode"] = route_mode
+
+        if st.session_state.pop("_agent_clear_inputs_on_rerun", False):
+            st.session_state["agent_nl_input"] = ""
+            st.session_state["agent_raw_text_input"] = ""
+            st.session_state["agent_query_input"] = ""
+            st.session_state["agent_inc_summary"] = False
+
         nl_request = ""
         explicit_intent = None
-        if route_mode.startswith("Natural"):
+        ui_profile = "combined"
+        if route_mode == "Natural Language Request":
             nl_request = st.text_area(
                 "Describe what you want to do",
                 height=95,
                 max_chars=4000,
-                placeholder="Example: Analyze this invoice, mask personal details, or answer a question from my saved documents...",
+                placeholder="Example: Analyze this invoice, mask personal details, classify this file, or answer a question from my saved documents...",
                 key="agent_nl_input",
             )
+            inferred = _infer_nl_ui_profile(nl_request)
+            if inferred == "unspecified":
+                src_choice = (
+                    st.segmented_control(
+                        "What are you working with?",
+                        options=["Document (Upload / Paste)", "Saved Documents (Search / Question)"],
+                        key="agent_nl_input_scope",
+                        **(
+                            {}
+                            if "agent_nl_input_scope" in st.session_state
+                            else {"default": "Document (Upload / Paste)"}
+                        ),
+                    )
+                    or "Document (Upload / Paste)"
+                )
+                ui_profile = "qa_search" if src_choice.startswith("Saved") else "combined"
+            else:
+                ui_profile = inferred
         else:
-            intent_keys = [w[0] for w in EXPLICIT_AGENT_WORKFLOWS]
-            intent_labels = {w[0]: w[1] for w in EXPLICIT_AGENT_WORKFLOWS}
-            intent_descs = {w[0]: w[2] for w in EXPLICIT_AGENT_WORKFLOWS}
-            if st.session_state.get("agent_explicit_intent") not in intent_keys:
-                st.session_state["agent_explicit_intent"] = intent_keys[0]
-            explicit_intent = st.selectbox(
-                "Choose a Task",
-                options=intent_keys,
-                format_func=lambda k: intent_labels[k],
-                key="agent_explicit_intent",
-            )
-            st.caption(intent_descs[explicit_intent])
+            explicit_intent = EXPLICIT_AGENT_WORKFLOWS[0][0]
+            st.caption(EXPLICIT_AGENT_WORKFLOWS[0][2])
+            ui_profile = "combined"
 
-        uploaded = render_upload_area(
-            key="agent_upload_file",
-            label="Upload Document (Optional — PDF, PNG, JPG, or TIFF)",
-        )
-        raw_text_in = st.text_area(
-            "Or Paste Document Text (Optional)",
-            height=80,
-            max_chars=100_000,
-            placeholder="Paste text here if you are not uploading a file...",
-            key="agent_raw_text_input",
-        )
-        query_in = st.text_input(
-            "Question for Saved Documents (Optional)",
-            placeholder="Enter a question when asking about documents in your library...",
-            key="agent_query_input",
-        )
-
-        owned_docs = st.session_state.get("library_docs") or []
-        doc_choices: dict[str, str | None] = {"None": None}
-        name_counts: dict[str, int] = {}
-        for d in owned_docs:
-            base_name = str(d.get("document_name") or "Document")
-            name_counts[base_name] = name_counts.get(base_name, 0) + 1
-            lbl = f"{base_name} ({d.get('document_category', 'Doc')} #{name_counts[base_name]})" if name_counts[base_name] > 1 else base_name
-            doc_choices[lbl] = str(d.get("document_id"))
-        c1, c2 = st.columns(2)
-        with c1:
-            sel_doc_lbl = st.selectbox("Saved Document (Optional)", options=list(doc_choices.keys()), key="agent_doc_sel")
-            sel_doc_id = doc_choices[sel_doc_lbl]
-        with c2:
-            default_ovr = st.session_state.get("classification_manual_override")
-            ovr_opts = ["Auto-Detect", *CLASSIFICATION_OUTCOMES]
-            ovr_idx = ovr_opts.index(default_ovr) if default_ovr in ovr_opts else 0
-            manual_cat = st.selectbox("Category Override (Optional)", options=ovr_opts, index=ovr_idx, key="agent_manual_cat")
-
-        c3, c4 = st.columns(2)
         mode_labels = {m[0]: m[1] for m in MASKING_MODES}
-        with c3:
-            mask_mode = st.selectbox(
-                "Privacy Masking Style",
-                options=[m[0] for m in MASKING_MODES],
-                format_func=lambda v: mode_labels.get(v, str(v)),
-                key="agent_mask_mode",
+        up_nonce = int(st.session_state.get("_agent_upload_nonce", 0))
+        uploaded = None
+        raw_text_in = ""
+        query_in = ""
+        sel_doc_id: str | None = None
+        manual_cat = "Auto-Detect"
+        mask_mode = str(st.session_state.get("agent_mask_mode") or "entity_replacement")
+        inc_sum = False
+
+        if ui_profile == "qa_search":
+            query_in = st.text_input(
+                "Question or Search Query",
+                placeholder="Ask a question or enter keywords for your saved documents...",
+                key="agent_query_input",
             )
-        with c4:
-            inc_sum = st.checkbox("Include AI Summary (Extra Approval)", value=False, key="agent_inc_summary")
+            owned_docs = st.session_state.get("library_docs") or []
+            doc_choices: dict[str, str | None] = {"All Saved Documents": None}
+            name_counts: dict[str, int] = {}
+            for d in owned_docs:
+                base_name = str(d.get("document_name") or "Document")
+                name_counts[base_name] = name_counts.get(base_name, 0) + 1
+                lbl = f"{base_name} ({d.get('document_category', 'Doc')} #{name_counts[base_name]})" if name_counts[base_name] > 1 else base_name
+                doc_choices[lbl] = str(d.get("document_id"))
+            c1, c2 = st.columns(2)
+            with c1:
+                sel_doc_lbl = st.selectbox("Saved Document (Optional)", options=list(doc_choices.keys()), key="agent_doc_sel")
+                sel_doc_id = doc_choices[sel_doc_lbl]
+            with c2:
+                ovr_opts = ["All Categories", *CLASSIFICATION_OUTCOMES]
+                manual_cat = st.selectbox("Category Filter (Optional)", options=ovr_opts, key="agent_qa_cat_filter")
+        else:
+            uploaded = render_upload_area(
+                key=f"agent_upload_file_{up_nonce}",
+                label="Upload Document (PDF, PNG, JPG, or TIFF)",
+            )
+            raw_text_in = st.text_area(
+                "Or Paste Document Text (Optional)",
+                height=80,
+                max_chars=100_000,
+                placeholder="Paste text here if you are not uploading a file...",
+                key="agent_raw_text_input",
+            )
+
+            show_category = ui_profile in ("classify", "index", "analysis", "combined")
+            show_mask_style = ui_profile in ("privacy_mask", "index", "analysis", "combined")
+            if show_category and show_mask_style:
+                c1, c2 = st.columns(2)
+                with c1:
+                    default_ovr = st.session_state.get("classification_manual_override")
+                    ovr_opts = ["Auto-Detect", *CLASSIFICATION_OUTCOMES]
+                    ovr_idx = ovr_opts.index(default_ovr) if default_ovr in ovr_opts else 0
+                    manual_cat = st.selectbox("Category Override (Optional)", options=ovr_opts, index=ovr_idx, key="agent_manual_cat")
+                with c2:
+                    mask_mode = st.selectbox(
+                        "Privacy Masking Style",
+                        options=[m[0] for m in MASKING_MODES],
+                        format_func=lambda v: mode_labels.get(v, str(v)),
+                        key="agent_mask_mode",
+                    )
+            elif show_category:
+                default_ovr = st.session_state.get("classification_manual_override")
+                ovr_opts = ["Auto-Detect", *CLASSIFICATION_OUTCOMES]
+                ovr_idx = ovr_opts.index(default_ovr) if default_ovr in ovr_opts else 0
+                manual_cat = st.selectbox("Category Override (Optional)", options=ovr_opts, index=ovr_idx, key="agent_manual_cat")
+            elif show_mask_style:
+                mask_mode = st.selectbox(
+                    "Privacy Masking Style",
+                    options=[m[0] for m in MASKING_MODES],
+                    format_func=lambda v: mode_labels.get(v, str(v)),
+                    key="agent_mask_mode",
+                )
+
+            if ui_profile == "combined":
+                inc_sum = st.checkbox(
+                    "Include AI Summary (requires second approval)",
+                    value=False,
+                    key="agent_inc_summary",
+                )
 
         has_req = bool((nl_request or "").strip()) or explicit_intent is not None
         if st.button(
@@ -456,18 +666,14 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
                 st.session_state["agent_workflow"] = None
                 st.session_state["agent_review"] = None
                 st.session_state["agent_expired_msg"] = None
-                eff_cat = None if manual_cat.startswith("Auto") else manual_cat
-                with st.spinner("Starting workflow..."):
+                eff_cat = None if manual_cat.startswith(("Auto", "All")) else manual_cat
+                with st.spinner("Starting task..."):
                     if uploaded is not None:
                         form_fields: dict[str, str] = {"masking_mode": mask_mode}
                         if (nl_request or "").strip():
                             form_fields["user_request"] = nl_request.strip()
                         if explicit_intent:
                             form_fields["explicit_intent"] = explicit_intent
-                        if (query_in or "").strip():
-                            form_fields["query"] = query_in.strip()
-                        if sel_doc_id:
-                            form_fields["document_id"] = sel_doc_id
                         if eff_cat:
                             form_fields["manual_category_override"] = eff_cat
                         if inc_sum:
@@ -488,14 +694,18 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
                             payload["user_request"] = nl_request.strip()
                         if explicit_intent:
                             payload["explicit_intent"] = explicit_intent
-                        if (raw_text_in or "").strip():
-                            payload["text"] = raw_text_in
-                        if (query_in or "").strip():
-                            payload["query"] = query_in.strip()
-                        if sel_doc_id:
-                            payload["document_id"] = sel_doc_id
-                        if eff_cat:
-                            payload["manual_category_override"] = eff_cat
+                        if ui_profile == "qa_search":
+                            if (query_in or "").strip():
+                                payload["query"] = query_in.strip()
+                            if sel_doc_id:
+                                payload["document_id"] = sel_doc_id
+                            if eff_cat:
+                                payload["document_category"] = eff_cat
+                        else:
+                            if (raw_text_in or "").strip():
+                                payload["text"] = raw_text_in
+                            if eff_cat:
+                                payload["manual_category_override"] = eff_cat
                         r_wf = api_client().start_agent_workflow_json(
                             auth_token=require_token(), payload=payload
                         )
@@ -506,7 +716,7 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
                     invalidate_dashboard_cache()
                     st.rerun()
                 else:
-                    handle_api_error(r_wf, title="Agent Workflow Start Failed")
+                    handle_api_error(r_wf, title="Task Start Failed")
         b2, b3 = st.columns(2)
         with b2:
             if st.button(
@@ -534,27 +744,35 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
                 else:
                     handle_api_error(r_st, title="Agent Refresh Failed")
         with b3:
+            has_any_draft = bool(
+                wf
+                or (nl_request or "").strip()
+                or (raw_text_in or "").strip()
+                or (query_in or "").strip()
+                or uploaded is not None
+            )
             if st.button(
-                "Cancel",
+                "Clear & Reset",
                 key="agent_cancel_btn",
                 type="secondary",
                 width="stretch",
                 wrap=True,
-                disabled=(not wf),
+                disabled=(not has_any_draft),
             ):
-                r_can = api_client().cancel_agent_workflow(
-                    auth_token=require_token(), workflow_id=str(wf["workflow_id"])
-                )
-                if r_can.ok or r_can.status_code in (404, 410):
-                    st.session_state["agent_workflow"] = None
-                    st.session_state["agent_review"] = None
-                    st.session_state["agent_expired_msg"] = (
-                        r_can.data.get("message") if r_can.ok else (r_can.error_message or "Workflow closed.")
+                if wf:
+                    r_can = api_client().cancel_agent_workflow(
+                        auth_token=require_token(), workflow_id=str(wf["workflow_id"])
                     )
-                    invalidate_dashboard_cache()
-                    st.rerun()
-                else:
-                    handle_api_error(r_can, title="Agent Cancellation Failed")
+                    if not (r_can.ok or r_can.status_code in (404, 410)):
+                        handle_api_error(r_can, title="Reset Failed")
+                        return
+                st.session_state["agent_workflow"] = None
+                st.session_state["agent_review"] = None
+                st.session_state["agent_expired_msg"] = None
+                st.session_state["_agent_upload_nonce"] = int(st.session_state.get("_agent_upload_nonce", 0)) + 1
+                st.session_state["_agent_clear_inputs_on_rerun"] = True
+                invalidate_dashboard_cache()
+                st.rerun()
 
     with col_orch:
         st.markdown("#### Agent Workflow Progress")
@@ -589,20 +807,21 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
         )
 
         tl_steps, pct, lbl = _build_agent_timeline(wf)
-        render_ai_processing_indicator(label=lbl, progress_percent=pct)
+        wf_tone = _agent_progress_tone(str(wf.get("status", "")) if isinstance(wf, dict) else "")
+        render_ai_processing_indicator(label=lbl, progress_percent=pct, tone=wf_tone)
         st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
         render_workflow_timeline(tl_steps)
 
     if isinstance(wf, dict):
         if wf.get("clarification_required") and wf.get("clarification_message"):
             render_error_box(
-                title="Please Clarify Your Request (or Use Explicit Operation Selection)",
+                title="Please Clarify Your Request (or Switch to Combined Document Analysis)",
                 message=str(wf["clarification_message"]),
                 tone="info",
             )
-            if route_mode.startswith("Natural"):
+            if route_mode == "Natural Language Request":
                 if st.button(
-                    "Switch to Explicit Operation Selection",
+                    "Switch to Combined Document Analysis",
                     key="agent_switch_explicit_btn",
                     type="secondary",
                 ):
@@ -795,6 +1014,11 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
                     why_required=why_map.get(gate, "Please review the text below before sharing with external AI."),
                     requested_operation=op or gate or "pending",
                     outbound_payload=preview,
+                    readable_preview=_build_readable_agent_preview(gate, rev, preview),
+                    request_details={
+                        "Approval Checkpoint": cp_id,
+                        "Gate": gate,
+                    },
                     payload_sha256=sha,
                     workflow_id=str(wf["workflow_id"]),
                     checkpoint_id=cp_id,
@@ -892,11 +1116,29 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
                 data={
                     "Selected Task": intent_display,
                     "Task Status": st_display,
-                    "Actions Performed": ", ".join(human_actions) if human_actions else "None completed yet",
                 },
                 icon="workflow",
                 badge=f"{len(human_actions)} action(s)",
                 badge_tone="primary" if human_actions else "neutral",
+            )
+            if human_actions:
+                actions_li = "".join(f"<li>{escape_html(act)}</li>" for act in human_actions)
+            else:
+                actions_li = "<li>None completed yet</li>"
+            st.markdown(
+                clean_html(
+                    f"""
+                    <div class="ds-card-static" style="margin-bottom:0.85rem;">
+                      <div style="font-weight:700;font-size:0.9rem;color:var(--ds-text-primary);margin-bottom:0.4rem;">
+                        Actions Performed
+                      </div>
+                      <ul style="margin:0;padding-left:1.2rem;font-size:0.84rem;color:var(--ds-text-secondary);line-height:1.55;">
+                        {actions_li}
+                      </ul>
+                    </div>
+                    """
+                ),
+                unsafe_allow_html=True,
             )
             adk_rec = wf.get("adk_recommendation")
             if isinstance(adk_rec, dict) and adk_rec.get("recommended_intent"):
@@ -945,43 +1187,176 @@ def render_agent_view(snapshot: BackendReadinessSnapshot) -> None:
 
             pii_res = wf.get("pii_result")
             priv_stat = wf.get("privacy_review_status") if isinstance(wf.get("privacy_review_status"), dict) else {}
-            if isinstance(pii_res, dict) or priv_stat.get("pii_inspected") or priv_stat.get("pii_masked"):
+            intent_now = str(wf.get("detected_intent") or "")
+            tools_now = list(wf.get("executed_tools") or [])
+            priv_scope = str(priv_stat.get("privacy_scope") or "")
+            is_qa_privacy = (
+                intent_now == "grounded_question_answering"
+                or priv_scope == "saved_documents_qa"
+                or "prepare_document_qa" in tools_now
+                or "prepare_rag_qa" in tools_now
+            )
+            is_adk_only = priv_scope == "adk_intent_only" and not isinstance(pii_res, dict) and not is_qa_privacy
+            has_doc_pii_activity = (
+                isinstance(pii_res, dict)
+                or is_qa_privacy
+                or (
+                    not is_adk_only
+                    and (priv_stat.get("pii_inspected") or priv_stat.get("pii_masked"))
+                    and any(t in tools_now for t in ("detect_pii", "mask_pii", "prepare_document_analysis", "index_document"))
+                )
+            )
+            # Also handle unit/UI tests that supply privacy_review_status without executed_tools
+            if not has_doc_pii_activity and not is_adk_only and (priv_stat.get("stats_available") or priv_stat.get("pii_inspected")):
+                has_doc_pii_activity = True
+
+            if has_doc_pii_activity:
                 any_rendered = True
                 pii_dict = pii_res if isinstance(pii_res, dict) else {}
-                det_raw = max(
-                    int(priv_stat.get("total_entities_detected") or 0),
-                    int(pii_dict.get("total_detected_entities") or 0),
-                )
-                mask_raw = max(
-                    int(priv_stat.get("total_entities_masked") or 0),
-                    int(pii_dict.get("total_masked_entities") or 0),
-                )
-                if priv_stat.get("pii_masked") and det_raw == 0 and mask_raw > 0:
-                    det_raw = mask_raw
-                uncertain_cnt = max(
-                    int(priv_stat.get("uncertain_detections") or 0),
-                    int(pii_dict.get("uncertain_detections") or 0),
-                )
-                review_req = bool(priv_stat.get("review_required") or pii_dict.get("review_required"))
-                mode_lbl = mode_labels.get(str(pii_dict.get("mode") or mask_mode), str(pii_dict.get("mode") or "Applied"))
-                render_key_value_grid(
-                    title="Privacy & Masking Summary",
-                    data={
-                        "Sensitive Items Detected": det_raw,
-                        "Sensitive Items Masked": mask_raw,
-                        "Items Needing Review": (
-                            f"{uncertain_cnt} uncertain (manual review recommended)"
-                            if review_req and uncertain_cnt > 0
-                            else ("Manual review recommended" if review_req else "0")
-                        ),
-                        "Masking Style": mode_lbl,
-                    },
-                    icon="shield-check",
-                    badge=f"{mask_raw} masked",
-                    badge_tone="success" if mask_raw > 0 else "neutral",
-                )
+                if is_qa_privacy:
+                    chunks_n = priv_stat.get("saved_chunks_reviewed")
+                    saved_desc = (
+                        f"Previously masked when saved ({chunks_n} excerpt(s) checked)"
+                        if chunks_n is not None
+                        else "Previously masked when saved to Document Library"
+                    )
+                    q_det = priv_stat.get("newly_detected_in_question")
+                    q_mask = priv_stat.get("newly_masked_in_question")
+                    q_unc = priv_stat.get("uncertain_in_question")
+                    if q_det is None and priv_stat.get("stats_available"):
+                        q_det = priv_stat.get("total_entities_detected")
+                    if q_mask is None and priv_stat.get("stats_available"):
+                        q_mask = priv_stat.get("total_entities_masked")
+                    if q_unc is None and priv_stat.get("stats_available"):
+                        q_unc = priv_stat.get("uncertain_detections")
+
+                    qa_priv_data = {
+                        "Saved Document Content": saved_desc,
+                        "New Sensitive Items in Question": str(q_det) if q_det is not None else "Not reported",
+                        "New Items Masked in Question": str(q_mask) if q_mask is not None else "Not reported",
+                        "Uncertain Detections": str(q_unc) if q_unc is not None else "Not reported",
+                    }
+                    render_key_value_grid(
+                        title="Saved Document & Question Privacy Check",
+                        data=qa_priv_data,
+                        icon="shield-check",
+                        badge="Saved Content Pre-Masked",
+                        badge_tone="success",
+                    )
+                elif intent_now == "privacy_inspection" or (
+                    priv_scope == "inspection_only" and "masked_text" not in pii_dict and "mask_pii" not in tools_now
+                ):
+                    det_val = pii_dict.get("total_detected_entities")
+                    if det_val is None and (priv_stat.get("stats_available") or priv_stat.get("total_entities_detected", 0) > 0):
+                        det_val = priv_stat.get("total_entities_detected")
+                    unc_val = pii_dict.get("uncertain_detections")
+                    if unc_val is None and (priv_stat.get("stats_available") or priv_stat.get("uncertain_detections", 0) > 0):
+                        unc_val = priv_stat.get("uncertain_detections")
+                    review_req = bool(priv_stat.get("review_required") or pii_dict.get("review_required"))
+                    render_key_value_grid(
+                        title="Privacy Inspection Summary",
+                        data={
+                            "Sensitive Items Detected": str(det_val) if det_val is not None else "Not reported",
+                            "Uncertain Detections": str(unc_val) if unc_val is not None else "Not reported",
+                            "Masking Applied": "Inspection only (text not modified)",
+                            "Manual Review": "Recommended" if review_req else "No issues flagged",
+                        },
+                        icon="shield-check",
+                        badge=f"{det_val} detected" if det_val is not None else "Inspected",
+                        badge_tone="warning" if review_req else "success",
+                    )
+                else:
+                    has_det = (
+                        pii_dict.get("total_detected_entities") is not None
+                        or bool(priv_stat.get("stats_available"))
+                        or int(priv_stat.get("total_entities_detected") or 0) > 0
+                    )
+                    has_mask = (
+                        pii_dict.get("total_masked_entities") is not None
+                        or bool(priv_stat.get("stats_available"))
+                        or int(priv_stat.get("total_entities_masked") or 0) > 0
+                    )
+                    det_raw = (
+                        max(
+                            int(priv_stat.get("total_entities_detected") or 0),
+                            int(pii_dict.get("total_detected_entities") or 0),
+                        )
+                        if has_det
+                        else None
+                    )
+                    mask_raw = (
+                        max(
+                            int(priv_stat.get("total_entities_masked") or 0),
+                            int(pii_dict.get("total_masked_entities") or 0),
+                        )
+                        if has_mask
+                        else None
+                    )
+                    if det_raw is not None and mask_raw is not None and priv_stat.get("pii_masked") and det_raw == 0 and mask_raw > 0:
+                        det_raw = mask_raw
+                    has_unc = (
+                        pii_dict.get("uncertain_detections") is not None
+                        or bool(priv_stat.get("stats_available"))
+                        or int(priv_stat.get("uncertain_detections") or 0) > 0
+                    )
+                    uncertain_cnt = (
+                        max(
+                            int(priv_stat.get("uncertain_detections") or 0),
+                            int(pii_dict.get("uncertain_detections") or 0),
+                        )
+                        if has_unc
+                        else None
+                    )
+                    review_req = bool(priv_stat.get("review_required") or pii_dict.get("review_required"))
+                    mode_lbl = mode_labels.get(str(pii_dict.get("mode") or mask_mode), str(pii_dict.get("mode") or "Applied"))
+                    if uncertain_cnt is None:
+                        rev_display = "Manual review recommended" if review_req else "Not reported"
+                    elif review_req and uncertain_cnt > 0:
+                        rev_display = f"{uncertain_cnt} uncertain (manual review recommended)"
+                    elif review_req:
+                        rev_display = "Manual review recommended"
+                    else:
+                        rev_display = "0"
+
+                    render_key_value_grid(
+                        title="Privacy & Masking Summary",
+                        data={
+                            "Sensitive Items Detected": str(det_raw) if det_raw is not None else "Not reported",
+                            "Sensitive Items Masked": str(mask_raw) if mask_raw is not None else "Not reported",
+                            "Items Needing Review": rev_display,
+                            "Masking Style": mode_lbl,
+                        },
+                        icon="shield-check",
+                        badge=f"{mask_raw} masked" if mask_raw is not None else "Protected",
+                        badge_tone="success" if (mask_raw or 0) > 0 else "neutral",
+                    )
+
                 if pii_dict.get("entities_metadata"):
                     render_entity_breakdown_pills(pii_dict["entities_metadata"])
+                elif isinstance(pii_dict.get("entity_counts_by_category"), dict) and pii_dict["entity_counts_by_category"]:
+                    cat_pills = "".join(
+                        status_badge_html(f"{str(k).replace('_', ' ').title()}: {v}", tone="accent")
+                        for k, v in pii_dict["entity_counts_by_category"].items()
+                    )
+                    st.markdown(
+                        f"<div style='display:flex;flex-wrap:wrap;gap:0.4rem;margin:0.3rem 0 0.65rem;'>{cat_pills}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+                masked_txt_out = pii_dict.get("masked_text")
+                if isinstance(masked_txt_out, str) and masked_txt_out.strip():
+                    render_section_heading("Masked Document Text", icon="shield-check", badge="Ready to Use")
+                    st.markdown(
+                        f'<div class="ds-hitl-payload-box">{escape_html(masked_txt_out)}</div>',
+                        unsafe_allow_html=True,
+                    )
+                    st.download_button(
+                        "Download Masked Text (.txt)",
+                        data=masked_txt_out,
+                        file_name="documind_masked_text.txt",
+                        mime="text/plain",
+                        key="agent_download_masked_txt_btn",
+                    )
 
             ext_res = wf.get("extraction_result")
             if isinstance(ext_res, dict) and ext_res:

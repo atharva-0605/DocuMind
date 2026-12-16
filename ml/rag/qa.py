@@ -216,6 +216,7 @@ class RAGQuestionAnsweringService:
             if pw not in warnings_out:
                 warnings_out.append(pw)
 
+        chunk_additional_redactions = 0
         for chunk in retrieved.chunks:
             if chunk.document_id not in doc_hashes:
                 stored = self.retrieval.repository.get_document(
@@ -229,12 +230,13 @@ class RAGQuestionAnsweringService:
                 doc_hashes[chunk.document_id] = stored.content_hash
 
             # Preserve chunk mapping while ensuring caller_redactions/reference sanitization on chunk text
-            c_san, _, _ = sanitize_external_references(
+            c_san, ref_cnts, c_caller_hits = sanitize_external_references(
                 chunk.chunk_text,
                 mask_dates=False,
                 mask_institution_names=False,
                 caller_redactions=caller_redactions,
             )
+            chunk_additional_redactions += int(sum(v for k, v in ref_cnts.items() if k != "CALLER_REDACTED")) + int(c_caller_hits)
             c_updated = chunk.model_copy(update={"chunk_text": c_san})
             sanitized_chunks.append(c_updated)
             sanitized_blocks.append(format_retrieved_chunk_block(c_updated))
@@ -244,6 +246,7 @@ class RAGQuestionAnsweringService:
 
         now_mono = time.monotonic()
         prep_id = f"ragqa_{secrets.token_urlsafe(16)}"
+        q_masked_total = int(q_prep.stage2_masked_count) + int(q_prep.external_reference_masked_count) + int(q_prep.caller_masked_count)
         prep = PreparedRAGAnswerRequest(
             preparation_id=prep_id,
             owner_id=owner_id,
@@ -261,6 +264,11 @@ class RAGQuestionAnsweringService:
             created_at_monotonic=now_mono,
             expires_at_monotonic=now_mono + float(self.settings.qa_auth_ttl_seconds),
             privacy_warnings=warnings_out,
+            question_detected_entities=q_prep.stage2_detected_count,
+            question_masked_entities=q_masked_total,
+            question_uncertain_detections=int(q_prep.stage2_uncertain_count),
+            chunk_additional_redactions=chunk_additional_redactions,
+            retrieved_chunks_count=len(sanitized_chunks),
         )
         self._pending[prep_id] = prep
         self._prune_pending()

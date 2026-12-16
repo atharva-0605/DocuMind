@@ -81,22 +81,7 @@ EXPLICIT_AGENT_WORKFLOWS: tuple[tuple[str, str, str], ...] = (
     (
         "combined_document_analysis",
         "Combined Document Analysis",
-        "Classify the document, protect sensitive details, extract structured information, validate consistency, and generate an AI summary.",
-    ),
-    (
-        "document_analysis_and_validation",
-        "Document Analysis & Validation",
-        "Extract structured fields and validate totals, dates, and required details after your approval.",
-    ),
-    (
-        "privacy_inspection_and_masking",
-        "Privacy Inspection & Masking",
-        "Detect and mask personal or sensitive details locally without sending anything to external AI.",
-    ),
-    (
-        "grounded_question_answering",
-        "Document Question Answering",
-        "Answer questions using your saved documents with supporting citations after your approval.",
+        "Classify the document, protect sensitive details locally, extract structured information, validate consistency, and optionally generate an AI summary.",
     ),
 )
 

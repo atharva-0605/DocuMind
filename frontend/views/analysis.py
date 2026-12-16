@@ -374,7 +374,21 @@ def render_analysis_view(snapshot: BackendReadinessSnapshot) -> None:
     with col_flow:
         st.markdown("#### Analysis Progress")
         tl_steps, pct, lbl = _build_stage3_timeline(wf)
-        render_ai_processing_indicator(label=lbl, progress_percent=pct)
+        st_top = str((wf or {}).get("workflow_status") or "")
+        an_tone = (
+            "success"
+            if st_top == "completed"
+            else (
+                "error"
+                if st_top == "failed"
+                else (
+                    "warning"
+                    if st_top in ("partial_success", "paused_external_unavailable", "awaiting_privacy_review", "awaiting_summary_authorization", "awaiting_classification_confirmation", "unsupported_document")
+                    else ("neutral" if st_top in ("cancelled", "expired") else "primary")
+                )
+            )
+        )
+        render_ai_processing_indicator(label=lbl, progress_percent=pct, tone=an_tone)
         st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
         render_workflow_timeline(tl_steps)
 

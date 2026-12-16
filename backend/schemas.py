@@ -408,6 +408,7 @@ class DocumentProcessResponse(BaseModel):
     pii_processing_time_ms: float = Field(ge=0.0)
     extraction_quality_flags: list[str] = Field(default_factory=list)
     ocr_quality_report: dict[str, Any] | None = None
+    extracted_text: str | None = None
 
 
 # --- Stage 3: GenAI Resumable Document Analysis API Schemas ---

@@ -33,15 +33,18 @@ _DATE_FORMATS: tuple[str, ...] = (
     "%Y-%m-%d",
     "%d-%m-%Y",
     "%d/%m/%Y",
+    "%d.%m.%Y",
     "%m/%d/%Y",
     "%Y/%m/%d",
     "%d-%b-%Y",
+    "%d-%B-%Y",
     "%d %b %Y",
     "%d %B %Y",
     "%b %d, %Y",
     "%B %d, %Y",
     "%B %d %Y",
     "%b %d %Y",
+    "%b-%d-%Y",
 )
 
 NON_AUTHENTICITY_DISCLAIMER = (
@@ -187,8 +190,55 @@ def _parse_period_range(period: str | None) -> tuple[date | None, date | None, s
     return d1, d2, "ok"
 
 
+_UNICODE_NORM_TABLE = str.maketrans(
+    {
+        "\u00a0": " ",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2212": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+    }
+)
+
+_CURRENCY_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "inr": ("inr", "rs", "rs.", "\u20b9", "rupees"),
+    "usd": ("usd", "$", "us$"),
+    "eur": ("eur", "\u20ac", "euro", "euros"),
+    "gbp": ("gbp", "\u00a3"),
+    "jpy": ("jpy", "\u00a5"),
+    "aud": ("aud", "a$"),
+    "cad": ("cad", "c$"),
+    "sgd": ("sgd", "s$"),
+}
+
+
 def _normalize_ws(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip()).lower()
+    return re.sub(r"\s+", " ", text.translate(_UNICODE_NORM_TABLE).strip()).lower()
+
+
+def _normalize_punct_words(text: str) -> str:
+    norm = _normalize_ws(text)
+    return re.sub(r"[^a-z0-9\[\]_]+", " ", norm).strip()
+
+
+def _currency_matches_quote(currency_val: str, quote_text: str) -> bool:
+    norm_val = _normalize_ws(currency_val)
+    norm_quote = _normalize_ws(quote_text)
+    if norm_val in norm_quote:
+        return True
+    aliases = _CURRENCY_EQUIVALENTS.get(norm_val)
+    if not aliases:
+        return False
+    for tok in aliases:
+        if tok in ("$", "\u20ac", "\u00a3", "\u00a5", "\u20b9"):
+            if tok in norm_quote:
+                return True
+        elif re.search(rf"\b{re.escape(tok.rstrip('.'))}\.?", norm_quote):
+            return True
+    return False
 
 
 _PROSE_SUMMARY_FIELDS: frozenset[str] = frozenset(
@@ -257,8 +307,20 @@ def _verify_field_evidence_alignment(
         if isinstance(val, list):
             val_strs = [str(x) for x in val]
             norm_q = _normalize_ws(quote)
+            punct_q = _normalize_punct_words(quote)
+            q_decs_list = _extract_decimals_from_text(quote)
+
+            def _dict_val_in_quote(dv: Any) -> bool:
+                s_dv = _normalize_ws(str(dv))
+                if s_dv in norm_q or (_normalize_punct_words(str(dv)) and _normalize_punct_words(str(dv)) in punct_q):
+                    return True
+                dv_dec = _parse_decimal(dv)
+                return dv_dec is not None and any(abs(q_d - dv_dec) == Decimal("0") for q_d in q_decs_list)
+
             matched_any = any(
-                _normalize_ws(s) in norm_q or (isinstance(x, dict) and any(_normalize_ws(str(dv)) in norm_q for dv in x.values() if dv))
+                _normalize_ws(s) in norm_q
+                or (bool(_normalize_punct_words(s)) and _normalize_punct_words(s) in punct_q)
+                or (isinstance(x, dict) and any(_dict_val_in_quote(dv) for dv in x.values() if dv))
                 for x, s in zip(val, val_strs)
             )
             checks.append(
@@ -312,9 +374,13 @@ def _verify_field_evidence_alignment(
         # Date or text check
         val_date, v_prec = _parse_date_flexible(val)
         if val_date is not None and v_prec == "day":
-            # Look for normalized date tokens inside quote
-            q_tokens = re.findall(r"\b(?:\d{1,4}[-/]\d{1,2}[-/]\d{1,4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b", quote)
+            # Look for normalized date tokens inside quote (supports slashes, hyphens, dots, and month names)
+            q_tokens = re.findall(
+                r"\b(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|[A-Za-z]{3,9}[-\s]+\d{1,2},?[-\s]+\d{4}|\d{1,2}[-\s]+[A-Za-z]{3,9}[-\s]+\d{4})\b",
+                quote.translate(_UNICODE_NORM_TABLE),
+            )
             parsed_q_dates = [_parse_date_flexible(t)[0] for t in q_tokens]
+            parsed_q_dates = [d for d in parsed_q_dates if d is not None]
             if parsed_q_dates and val_date not in parsed_q_dates:
                 all_supported = False
                 checks.append(
@@ -345,11 +411,18 @@ def _verify_field_evidence_alignment(
 
         norm_val = _normalize_ws(str(val))
         norm_quote = _normalize_ws(quote)
-        is_supported = (
-            (_token_overlap_ratio(norm_val, norm_quote) >= 0.5)
-            if fname in _PROSE_SUMMARY_FIELDS
-            else (not norm_val or norm_val in norm_quote)
-        )
+        punct_val = _normalize_punct_words(str(val))
+        punct_quote = _normalize_punct_words(quote)
+        if fname == "currency":
+            is_supported = not norm_val or _currency_matches_quote(str(val), quote)
+        elif fname in _PROSE_SUMMARY_FIELDS:
+            is_supported = _token_overlap_ratio(norm_val, norm_quote) >= 0.5
+        else:
+            is_supported = (
+                not norm_val
+                or norm_val in norm_quote
+                or (len(punct_val) >= 2 and punct_val in punct_quote)
+            )
         if not is_supported:
             all_supported = False
             checks.append(

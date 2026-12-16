@@ -11,7 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import fitz
+import pymupdf as fitz
 import pytest
 from dotenv import load_dotenv
 from fastapi.testclient import TestClient

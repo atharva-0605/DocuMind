@@ -118,7 +118,7 @@ def render_workflow_timeline(steps: Sequence[Mapping[str, Any]]) -> None:
                 f"""
                 <div class="ds-timeline-step">
                   <span class="ds-timeline-index" style="background:{bg};color:{fg};">{idx}</span>
-                  <div style="flex:1;min-width:0;">
+                  <div style="flex:1 1 170px;min-width:0;">
                     <div style="display:flex;align-items:center;gap:0.45rem;font-weight:700;font-size:0.88rem;">
                       {lucide_icon(icon_name, size=15, color=fg)}
                       <span>{escape_html(step.get("title", ""))}</span>
@@ -153,6 +153,8 @@ def render_hitl_approval_panel(
     show_security_details: bool = False,
     privacy_reminder: str | None = None,
     payload_heading: str = "Information to Be Shared with AI",
+    readable_preview: str | None = None,
+    request_details: Mapping[str, Any] | None = None,
     redactions_key: str | None = None,
     redactions_label: str = "Remove Additional Sensitive Words or Values (comma-separated, optional)",
     redactions_placeholder: str = "e.g. Acme Vendor LLC, INV-9921",
@@ -169,6 +171,8 @@ def render_hitl_approval_panel(
     """Unified, wide, fail-closed Human-in-the-Loop privacy authorization panel."""
     payload_text = str(outbound_payload or "")
     has_payload = bool(payload_text.strip())
+    readable_text = str(readable_preview or "").strip()
+    using_clean_preview = bool(has_payload and readable_text and readable_text != payload_text.strip())
     approve_disabled = (not has_payload) or extra_approve_disabled
 
     badges_html = "".join(status_badge_html(lbl, tone=tn) for lbl, tn in security_badges if lbl)
@@ -221,10 +225,17 @@ def render_hitl_approval_panel(
         unsafe_allow_html=True,
     )
     if has_payload:
-        st.markdown(
-            f'<div class="ds-hitl-payload-box">{escape_html(payload_text)}</div>',
-            unsafe_allow_html=True,
-        )
+        if using_clean_preview:
+            st.caption("Readable preview of what will be reviewed before sharing with AI.")
+            st.markdown(
+                f'<div class="ds-hitl-payload-box">{escape_html(readable_text)}</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f'<div class="ds-hitl-payload-box">{escape_html(payload_text)}</div>',
+                unsafe_allow_html=True,
+            )
     else:
         render_error_box(
             title="Information Not Available for Review",
@@ -254,14 +265,29 @@ def render_hitl_approval_panel(
                 disabled=not has_payload,
             )
 
-    if show_security_details and (payload_sha256 or workflow_id or checkpoint_id):
-        with st.expander("Verification Details", expanded=False):
+    has_request_details = bool(using_clean_preview or request_details or (show_security_details and (payload_sha256 or workflow_id or checkpoint_id)))
+    if has_payload and has_request_details:
+        with st.expander("Exact Request Details", expanded=False):
+            st.caption(
+                "Exact untruncated outbound request bound to your approval hash. "
+                "Approving transmits this exact request verbatim."
+            )
+            if requested_operation:
+                st.caption(f"Operation: `{requested_operation}`")
             if workflow_id:
-                st.caption(f"Session Reference: `{workflow_id}`")
+                st.caption(f"Workflow Reference: `{workflow_id}`")
             if checkpoint_id:
                 st.caption(f"Checkpoint Reference: `{checkpoint_id}`")
             if payload_sha256:
-                st.caption(f"Payload Verification Digest: `{payload_sha256}`")
+                st.caption(f"Payload Verification Digest (SHA-256): `{payload_sha256}`")
+            if isinstance(request_details, Mapping):
+                for dk, dv in request_details.items():
+                    if dv not in (None, "", []):
+                        st.caption(f"{str(dk)}: `{dv}`")
+            st.markdown(
+                f'<div class="ds-hitl-payload-box">{escape_html(payload_text)}</div>',
+                unsafe_allow_html=True,
+            )
 
     if cancel_key:
         c1, c2, c3 = st.columns([1.45, 1.2, 0.95])

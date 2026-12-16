@@ -179,8 +179,9 @@ def render_sidebar(snapshot: BackendReadinessSnapshot | None = None) -> str:
                     st.session_state["sidebar_collapsed"] = True
                     st.rerun()
 
+            visible_pages = [p for p in NAV_PAGES if not (authed and p.key == "auth")]
             last_group: str | None = None
-            for page in NAV_PAGES:
+            for page in visible_pages:
                 group = _nav_group_for_key(page.key)
                 if group != last_group:
                     st.markdown(f'<div class="ds-nav-section-label">{escape_html(group)}</div>', unsafe_allow_html=True)
@@ -309,8 +310,9 @@ def render_sidebar(snapshot: BackendReadinessSnapshot | None = None) -> str:
                 st.session_state["sidebar_collapsed"] = False
                 st.rerun()
 
+            visible_pages_c = [p for p in NAV_PAGES if not (authed and p.key == "auth")]
             last_group_c: str | None = None
-            for page in NAV_PAGES:
+            for page in visible_pages_c:
                 group = _nav_group_for_key(page.key)
                 if last_group_c is not None and group != last_group_c:
                     st.markdown(

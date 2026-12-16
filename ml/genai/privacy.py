@@ -107,6 +107,8 @@ class PreparedExternalText:
     blocking_privacy_concerns: list[str]
     privacy_warnings: list[str]
     review_required: bool
+    stage2_detected_count: int | None = None
+    stage2_uncertain_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -277,6 +279,8 @@ def prepare_text_for_external_genai(
         payload_sha256=compute_payload_sha256(sanitized),
         stage2_detection_mode=str(stage2_res["detection_mode"]),
         stage2_masked_count=int(stage2_res["total_masked_entities"]),
+        stage2_detected_count=int(stage2_res["total_detected_entities"]),
+        stage2_uncertain_count=int(stage2_res.get("uncertain_detections", 0)),
         external_reference_masked_count=ext_ref_total,
         caller_masked_count=caller_hits,
         external_reference_counts_by_type=ref_counts,

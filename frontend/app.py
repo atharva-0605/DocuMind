@@ -151,6 +151,10 @@ def main() -> None:
         render_auth_view(snapshot)
         return
 
+    if active == "auth":
+        set_active_page("dashboard")
+        active = "dashboard"
+
     renderer = page_renderers.get(active, render_dashboard_view)
     renderer(snapshot)
 
