@@ -1,5 +1,6 @@
-# Stage 2, Phase 2.4 (Google Colab / CUDA GPU Training Environment)
-# Install PyTorch CUDA wheel natively provided by Colab or CUDA index before/with these pins.
+# GPU training dependencies for PII detection
+# Use a CUDA-compatible PyTorch installation.
+
 torch>=2.2.0
 transformers>=4.45.0,<6.0.0
 tokenizers>=0.20.0

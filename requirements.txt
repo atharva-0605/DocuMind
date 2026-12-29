@@ -1,18 +1,31 @@
-# DocuMind — Core & Full-Stack Dependencies
-# Verified compatible via `pip check` on Python 3.12.0
-
+# Core ML and data processing
 numpy==2.5.5
 pandas==3.1.2
 scikit-learn==1.9.1
+joblib==1.6.0
+pyarrow==26.0.1
+
+# Document processing and OCR
 pymupdf==2.2
 pytesseract==0.3.13
 Pillow==13.0.0
-joblib==1.6.0
-matplotlib==3.11.2
-python-dotenv==1.2.4
-pytest==9.2.0
 
-# Stage 1, Phase 1.6 (Local FastAPI Backend & Integration Testing)
+# Deep learning and NLP
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+transformers==5.26.0
+tokenizers==0.23.3
+safetensors==0.8.0
+sentence-transformers==6.3.0
+
+# Generative AI and agent workflows
+langchain==1.5.2
+langchain-google-genai==4.5.4
+langchain-text-splitters==1.2.0
+langgraph==1.2.25
+google-adk==2.16.0
+
+# Backend
 fastapi==0.165.2
 uvicorn==0.55.0
 python-multipart==0.0.34
@@ -20,40 +33,16 @@ pydantic==2.14.4
 pydantic-settings==2.16.4
 httpx==0.29.0
 
-# Stage 2, Phase 2.2 (Lightweight Parquet Dataset Acquisition)
-pyarrow==26.0.1
-
-# Stage 2, Phase 2.3 (Lightweight Rust WordPiece Tokenizer Only; No PyTorch/Transformers)
-tokenizers==0.23.3
-
-# Stage 2, Phase 2.4 (Local CPU-Only Deep Learning Environment; No Local CUDA)
-# Installed CPU PyTorch wheel via: pip install torch==2.15.0+cpu --index-url https://download.pytorch.org/whl/cpu
---extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.15.0+cpu
-transformers==5.26.0
-safetensors==0.8.0
-
-# Stage 3, Phase 3.1 (Gemini API & LangChain Integration)
-langchain==1.5.2
-langchain-google-genai==4.5.4
-
-# Stage 4, Phase 4.1 (RAG Initialization & Document Chunking)
-langchain-text-splitters==1.2.0
-
-# Stage 4, Phase 4.2 (Local Embedding Generation)
-sentence-transformers==6.3.0
-
-# Stage 4, Phase 4.3 (PostgreSQL + pgvector Persistent Storage)
+# Database and authentication
 psycopg[binary]==3.3.9
 pgvector==0.5.1
+argon2-cffi==25.1.0
 
-# Stage 5, Phases 5.2 & 5.3 (LangGraph Workflow Orchestration & Bounded Google ADK Intent Integration)
-langgraph==1.2.25
-google-adk==2.16.0
-
-# Stage 6, Phase 6.1 (Premium Streamlit Frontend Foundation)
+# Frontend and visualization
 streamlit==1.68.0
 plotly==7.2.0
+matplotlib==3.11.2
 
-# Stage 6, Phase 6.2 (Argon2id Password Hashing & Persistent Auth)
-argon2-cffi==25.1.0
+# Configuration and testing
+python-dotenv==1.2.4
+pytest==9.2.0
