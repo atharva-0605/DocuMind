@@ -1,4 +1,4 @@
-"""DocuSafe AI — Stage 2 Sensitive Information (PII) Detection package."""
+"""DocuMind — Stage 2 Sensitive Information (PII) Detection package."""
 
 from ml.pii.config import (
     DEFAULT_PII_MAX_SEQ_LENGTH,

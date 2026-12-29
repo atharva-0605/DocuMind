@@ -1,6 +1,6 @@
 """Reproducible Stage 2, Phase 2.2 PII dataset acquisition, validation, deduplication, and split locking.
 
-Acquires bounded approved subsets into E:/DocuSafe_PII_Data without loading tokenizers,
+Acquires bounded approved subsets into <PII_DATA_DIR> without loading tokenizers,
 PyTorch, or Transformers, while preserving Stage 1 artifacts and enforcing strict leakage barriers.
 """
 

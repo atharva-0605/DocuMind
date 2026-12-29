@@ -32,7 +32,7 @@ def generate_error_analysis_plots(
 
     fig, axes = plt.subplots(4, 2, figsize=(16, 22), dpi=140)
     fig.suptitle(
-        "DocuSafe AI — Stage 2 Phase 2.5.1 Validation Error Analysis (n=3,464 Docs, Full DistilBERT FP32)",
+        "DocuMind — Stage 2 Phase 2.5.1 Validation Error Analysis (n=3,464 Docs, Full DistilBERT FP32)",
         fontsize=14,
         fontweight="bold",
         y=0.995,

@@ -26,7 +26,7 @@ _logger = logging.getLogger("docusafe.genai.classifier")
 SemanticLabelLiteral = Literal["Invoice", "Receipt", "Resume", "Letter", "Form", "Unknown"]
 CANONICAL_SEMANTIC_LABELS: frozenset[str] = frozenset(DOCUMENT_CLASSES) | {UNKNOWN_CLASS}
 
-_SYSTEM_PROMPT = """You are DocuSafe AI's Stage 3 semantic document classifier.
+_SYSTEM_PROMPT = """You are DocuMind's Stage 3 semantic document classifier.
 Classify the document's PRIMARY PURPOSE into EXACTLY ONE canonical label:
 - Invoice: Commercial bill or payment request for goods or services awaiting payment.
 - Receipt: Payment acknowledgment or proof of money/fees already paid or received, including institutional student fee receipts, challan/fee-paid vouchers, and retail cash/card receipts.

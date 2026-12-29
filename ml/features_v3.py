@@ -1,4 +1,4 @@
-"""Domain-agnostic sparse feature transformers for DocuSafe AI Version 3 (Phase 1.7.3).
+"""Domain-agnostic sparse feature transformers for DocuMind Version 3 (Phase 1.7.3).
 
 All transformers are scikit-learn compatible, stateless or fold-fitted inside Pipelines,
 persist cleanly with joblib, and expose zero source/template/file/partition identifiers.

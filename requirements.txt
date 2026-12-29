@@ -1,4 +1,4 @@
-# DocuSafe AI — Stage 1 (Classical ML & OCR) Dependencies
+# DocuMind — Core & Full-Stack Dependencies
 # Verified compatible via `pip check` on Python 3.12.0
 
 numpy==2.5.5

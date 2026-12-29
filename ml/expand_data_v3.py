@@ -1,8 +1,8 @@
-"""Budget-bounded selective dataset acquisition for DocuSafe AI Version 3 (Phase 1.7.2).
+"""Budget-bounded selective dataset acquisition for DocuMind Version 3 (Phase 1.7.2).
 
-Preserves E:/DocuSafe_Data_V2 completely unmodified while writing newly acquired raw files,
+Preserves <DATA_DIR> completely unmodified while writing newly acquired raw files,
 a unified V3 manifest (referencing V2 rows cleanly without duplicating V2 raw files), and
-detailed acquisition diagnostics under E:/DocuSafe_Data_V3.
+detailed acquisition diagnostics under <DATA_DIR_V3>.
 """
 
 from __future__ import annotations
@@ -293,7 +293,7 @@ def load_v2_baseline(v2_dir: Path, v3_dir: Path) -> tuple[list[dict[str, str]], 
 
 
 class V3ManifestStore:
-    """Thread-safe resumable store for E:/DocuSafe_Data_V3/manifest_v3.csv."""
+    """Thread-safe resumable store for <DATA_DIR_V3>/manifest_v3.csv."""
 
     def __init__(self, v2_dir: Path, v3_dir: Path) -> None:
         self.v2_dir = v2_dir

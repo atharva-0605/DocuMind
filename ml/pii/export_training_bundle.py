@@ -3,7 +3,7 @@
 Exports ONLY the code modules, processed train/validation Parquets, validation ground-truth
 span offsets (strictly excluding raw document text and independent test partitions), pinned
 tokenizer files, manifests, attributions, and dependency pins into:
-    E:/DocuSafe_PII_Data/external/colab_training_bundle.zip
+    <PII_DATA_DIR>/external/colab_training_bundle.zip
 """
 
 from __future__ import annotations
@@ -131,7 +131,7 @@ def export_colab_training_bundle(
         ]
     )
     attribution_txt = (
-        "DocuSafe AI — Stage 2 Phase 2.4 Colab Training Bundle\n"
+        "DocuMind — Stage 2 Phase 2.4 Colab Training Bundle\n"
         "=====================================================\n"
         "Scope: Non-commercial academic/portfolio research training ONLY.\n\n"
         "Included Derived Datasets & Attributions:\n"

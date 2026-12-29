@@ -1,8 +1,8 @@
 """Stage 1, Phase 1.7.3: Version 3 model training, source generalization, calibration, rejection tuning, and freeze.
 
 Strictly uses only training (1,098) and development (258 known + 131 Unknown) partitions
-under E:/DocuSafe_Data_V3. Historical and fresh test texts are NEVER accessed or evaluated.
-Version 1, Version 2, models/active_model.json, and E:/DocuSafe_Data_V2 remain untouched.
+under <DATA_DIR_V3>. Historical and fresh test texts are NEVER accessed or evaluated.
+Version 1, Version 2, models/active_model.json, and <DATA_DIR> remain untouched.
 """
 
 from __future__ import annotations
@@ -1223,7 +1223,7 @@ def run_v3_training_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train and freeze Phase 1.7.3 DocuSafe AI Version 3 candidate.")
+    parser = argparse.ArgumentParser(description="Train and freeze Phase 1.7.3 DocuMind Version 3 candidate.")
     parser.add_argument("--v3-data-dir", type=Path, default=V3_DATA_DIR)
     parser.add_argument("--models-dir", type=Path, default=MODELS_DIR)
     args = parser.parse_args()

@@ -52,7 +52,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def resolve_tokenizer_cache_dir(pii_data_dir: Path | None = None) -> Path:
-    """Resolve the local tokenizer cache directory inside E:/DocuSafe_PII_Data/processed."""
+    """Resolve the local tokenizer cache directory inside <PII_DATA_DIR>/processed."""
     root = (pii_data_dir or PII_DATA_DIR).resolve()
     return root / DEFAULT_TOKENIZER_CACHE_SUBDIR
 

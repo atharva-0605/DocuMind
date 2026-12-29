@@ -22,7 +22,7 @@ DEFAULT_ADK_TIMEOUT_SECONDS = 20.0
 
 
 class AgentSettings(BaseSettings):
-    """Safety-first, CPU-bounded settings for controlled DocuSafe AI agent tool execution."""
+    """Safety-first, CPU-bounded settings for controlled DocuMind agent tool execution."""
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",

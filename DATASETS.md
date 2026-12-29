@@ -1,14 +1,14 @@
-# DocuSafe AI — Stage 1 Dataset Documentation
+# DocuMind — Dataset Documentation, Attribution & Data Contracts
 
-## Revised Academic & Portfolio Scope
+## Academic & Portfolio Scope
 
-- DocuSafe AI is exclusively a **non-commercial academic and portfolio project** (no monetization or commercial distribution).
+- DocuMind is exclusively a **non-commercial academic and portfolio project** (no monetization or commercial distribution).
 - Non-commercial research datasets are acceptable for local academic training and evaluation where permitted by upstream terms, **provided privacy, authorization, and redistribution rules are satisfied**.
 - Public model redistribution and hosted web demonstrations require separate permission verification; local academic demonstration is acceptable when public hosting is restricted.
 
 ## Storage & Configuration
 
-- **Configured `DATA_DIR`:** `E:/DocuSafe_Data_V2` (configured via local `.env`, excluded from Git).
+- **Configured `DATA_DIR`:** Defaults to `./data` inside the repository, or configure an external directory via `DATA_DIR` in local `.env` (excluded from Git).
 - **Layout:**
   - `raw/invoice/`, `raw/receipt/`, `raw/resume/`, `raw/letter/`, `raw/form/` (known supervised classes)
   - `raw/unknown/` (held-out out-of-distribution evaluation documents; excluded from supervised training)
@@ -78,7 +78,7 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
   - `validation_synthetic` (`89`) and `test_synthetic` (`186`) isolate recovered synthetic official evaluation splits without leaking synthetic documents into genuine evaluation or moving official `validation`/`test` splits into `train`.
   - `unknown_val` (`51`) and `unknown_test` (`85`) preserve held-out `Unknown` evaluation partitions.
 - **Quality, Language & Deduplication Filtering (`76` excluded out of `1,402`):** `empty_text`: 25, `non_english_language`: 22, `insufficient_text`: 20, `exceeds_page_limit`: 8, `exact_text_duplicate`: 1 (verified `0` cross-split `group_id` leaks and `0` official boundary violations).
-- **Eligible Processed Dataset (`1,326` documents in `E:/DocuSafe_Data_V2/processed/`):**
+- **Eligible Processed Dataset (`1,326` documents in `<DATA_DIR>/processed/`):**
   - `Invoice` (`245`): `94` `train` (synthetic), `28` `validation_synthetic`, `123` `test_synthetic`, `0` genuine eval.
   - `Receipt` (`218`): `123` `train` (`14` genuine + `109` synthetic), `27` `validation_genuine`, `27` `test_genuine`, `33` `validation_synthetic`, `8` `test_synthetic`.
   - `Resume` (`253`): `188` `train` (`172` synthetic + `16` placeholder), `28` `validation_synthetic`, `30` `test_synthetic`, `7` `test_genuine` (`Careerflow/ResumeBench` final-eval-only).
@@ -93,21 +93,31 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
 
 ## Acquisition & Preprocessing Instructions
 
-1. Ensure `.env` sets `DATA_DIR=E:/DocuSafe_Data_V2` (or your desired local non-synced directory).
-2. Acquire raw documents (seed `42`, max `2` workers, `1 GB` download budget):
+1. Ensure `.env` sets `DATA_DIR` (leave empty for `./data`, or point to a local non-synced directory outside Git).
+2. For SEC EDGAR acquisition (`UPLOAD` letters), configure a Fair-Access compliant contact identifier in `.env` or your shell environment (required only when running the SEC collector in `ml.download_data`):
+
+   ```powershell
+   $env:SEC_EDGAR_CONTACT_EMAIL="your.email@domain.com"
+   # Or override the full header directly:
+   # $env:SEC_EDGAR_USER_AGENT="DocuMind/1.0 (your.email@domain.com)"
+   ```
+
+   If neither variable is set, `ml.download_data` raises a `RuntimeError` before sending SEC EDGAR requests.
+
+3. Acquire raw documents (seed `42`, max `2` workers, `1 GB` download budget):
 
    ```powershell
    .\.venv\Scripts\python.exe -m ml.download_data
    .\.venv\Scripts\python.exe -m ml.download_data --resumebench-real
    ```
 
-3. Run OCR, cleaning, deduplication, and group-aware partitioning:
+4. Run OCR, cleaning, deduplication, and group-aware partitioning:
 
    ```powershell
    .\.venv\Scripts\python.exe -m ml.preprocess
    ```
 
-4. Verify the dataset, preprocessing, and splits:
+5. Verify the dataset, preprocessing, and splits:
 
    ```powershell
    .\.venv\Scripts\python.exe -m pytest -v
@@ -115,9 +125,9 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
 
 ---
 
-## Version 3 Targeted Expansion Dataset (`E:/DocuSafe_Data_V3`, Phase 1.7.2)
+## Version 3 Targeted Expansion Dataset (`<DATA_DIR_V3>`, Phase 1.7.2)
 
-- **Separate Workspace Preservation:** All `1,402` raw / `1,326` eligible Version 2 files and splits in `E:/DocuSafe_Data_V2` remain completely unmodified. Version 3 lives separately at `V3_DATA_DIR` (`E:/DocuSafe_Data_V3`), importing existing V2 records by relative reference without duplicating `410 MiB` of V2 raw media or re-running OCR on V2 documents.
+- **Separate Workspace Preservation:** All `1,402` raw / `1,326` eligible Version 2 files and splits in `<DATA_DIR>` remain completely unmodified. Version 3 lives separately at `DATA_DIR_V3` (defaults to `<DATA_DIR parent>/DocuSafe_Data_V3`), importing existing V2 records by relative reference without duplicating `410 MiB` of V2 raw media or re-running OCR on V2 documents.
 - **V3 Expansion Sources & Verified Outcomes (`825` Newly Acquired / `143.07 MiB`, Zero Collectors Failed):**
 
 | Class | Added Source(s) | Origin | License / Basis | Raw Added | Eligible Added | V3 New Partition Breakdown (`train_add / val_add / unk_val_add / fresh_gen / fresh_syn / unk_fresh`) |
@@ -139,7 +149,7 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
   - Fresh untouched independent test coverage (`262` docs): `test_fresh_genuine = 104` (`Receipt: 44`, `Letter: 30`, `Form: 30`), `test_fresh_synthetic = 40` (`Invoice: 40` held-out FATURA2 templates), `unknown_test_fresh = 118` (`CUAD`, `Panhapich`, `PubLayNet` — zero `DocLayNet` overlap).
   - Additional V3 exclusions (`29` new docs): `empty_text: 12`, `v3_group_cross_split: 8`, `non_english_language: 7`, `insufficient_text: 1`, `v2_exact_text_duplicate: 1`.
 - **Remaining Honest Gaps:** Genuine commercial/institutional `Invoice` documents, genuine full-document training `Resume` documents (`7` `ResumeBench` PDFs remain test-only), educational fee receipts, and hospital payment receipts remain absent publicly due to format, privacy (FERPA/HIPAA), and licensing barriers.
-- **Fresh Test Consumption Lock (Phase 1.7.4):** The `262` fresh independent test records (`fresh_eval_manifest.json`, SHA-256 `2ee47b009ff366cbe9333df540ea8c6a706d1cafeb212258b6424ee0fd2bf818`) were evaluated one time in [ml/evaluate_v3_final.py](file:///c:/Users/DELL/Desktop/RAG%20Project/ml/evaluate_v3_final.py) under frozen protocol commit `95d8ca5` with zero retraining or threshold tuning; do not repurpose these splits for training or hyperparameter tuning.
+- **Fresh Test Consumption Lock (Phase 1.7.4):** The `262` fresh independent test records (`fresh_eval_manifest.json`, SHA-256 `2ee47b009ff366cbe9333df540ea8c6a706d1cafeb212258b6424ee0fd2bf818`; V3 `splits.csv`, SHA-256 `727b97c9cd17ef0905bf3b9677189bebedac919f5efd8117004175923272cbd7`; `manifest_v3.csv`, SHA-256 `7bda82b822757e40ade31a9d70446851a32b394d5241f2ba7d9c0c157b4fd6c3`; V2 `documents.csv`, SHA-256 `2b09ef818bd8f47b8e900620562c7232f65788ce7a1f78191ba408ce5a4bd00a`) were evaluated one time in [ml/evaluate_v3_final.py](ml/evaluate_v3_final.py) under frozen protocol commit `95d8ca5` with zero retraining or threshold tuning; do not repurpose these splits for training or hyperparameter tuning.
 - **Re-Running V3 Scripts:**
 
   ```powershell
@@ -150,16 +160,17 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
 
 ---
 
-## Stage 2 PII Detection Dataset (`E:/DocuSafe_PII_Data`, Phase 2.2)
+## Stage 2 PII Detection Dataset (`<PII_DATA_DIR>`, Phase 2.2)
 
-- **Separate Workspace:** Stored entirely outside Git under `PII_DATA_DIR` (`E:/DocuSafe_PII_Data/{raw,interim,reports}`) leaving Stage 1 `E:/DocuSafe_Data_V2` and `E:/DocuSafe_Data_V3` completely untouched.
+- **Separate Workspace:** Stored entirely outside Git under `DOCUSAFE_PII_DATA_DIR` (defaults to `<DATA_DIR parent>/DocuSafe_PII_Data`), with `{raw,interim,processed,external,reports}` subdirectories, leaving Stage 1 `<DATA_DIR>` and `<DATA_DIR_V3>` completely untouched.
 - **Acquired & Verified Sources (`30,000` Acquired -> `29,621` Eligible, `355.79 MiB` Total Disk):**
-  - `nvidia/Nemotron-PII` (`CC-BY-4.0`, `rev: b70ffaf5`, `17,964` eligible): `train = 12,987`, `validation = 2,232`, `test_in_domain = 2,651`, `test_template_heldout = 94`. *(Resolved `100k/100k` actual HF Parquet vs `50k/50k` README card count).*
-  - `gretelai/synthetic_pii_finance_multilingual` (`Apache-2.0`, `rev: 7b844d16`, English shards only `25.86 MiB`, `9,919` eligible): `train = 6,956`, `validation = 1,232`, `test_in_domain = 1,444`, `test_template_heldout = 287`.
-  - `ai4privacy/pii-masking-openpii-1m` (`CC-BY-4.0` card, `rev: ecfdc547`, bounded EN validation slice `963` eligible): isolated **`test_source_heldout` only** (unseen publisher; missing `DOB`/`BANK_ACCOUNT`).
-  - `somukandula/maskara-indian-pii-200k` (`MIT`, `rev: 0146bc56`, `template_disjoint_eval` `en-IN`/`en-US` `775` eligible): isolated **`test_indian_stress` only** (`real_world_eval` excluded; preserves unsupported `AADHAAR`, `PAN_CARD`, `UPI_ID` separately).
-- **Partitions & Integrity (`frozen_test_manifest.json` SHA-256 `1ad721f73556479c25e5bb5329c9eef79d9a3322ec82019f7f3409c02ad414ad`):** `train = 19,943`, `validation = 3,464`, `test_in_domain = 4,095`, `test_template_heldout = 381`, `test_source_heldout = 963`, `test_indian_stress = 775` (includes `5,010` regex-screened zero-PII negative records; `0` train/test exact, template, or held-out `document_type` leaks).
-- **Re-Running PII Acquisition & Phase 2.3 Preprocessing:**
+  - `nvidia/Nemotron-PII` (`CC-BY-4.0`, `rev: b70ffaf5ff39e079776134c5bf4381f00a9fd1ed`, `293.07 MiB`, `17,964` eligible): `train = 12,987`, `validation = 2,232`, `test_in_domain = 2,651`, `test_template_heldout = 94`. *(Resolved `100k/100k` actual HF Parquet shards vs. `50k/50k` README card count; missing `PASSPORT` labels handled via partial-label bitmask.)*
+  - `gretelai/synthetic_pii_finance_multilingual` (`Apache-2.0`, `rev: 7b844d16738527a04264f50214cb426a4cea0897`, English shards only `25.86 MiB`, `9,919` eligible): `train = 6,956`, `validation = 1,232`, `test_in_domain = 1,444`, `test_template_heldout = 287`.
+  - `ai4privacy/pii-masking-openpii-1m` (`CC-BY-4.0` card README / YAML `other`, `rev: ecfdc547f4a0955600cfe6ab98ba2a162207fcc0`, bounded EN validation slice `963` eligible): isolated **`test_source_heldout` only** (unseen publisher; missing `DOB`/`BANK_ACCOUNT`).
+  - `somukandula/maskara-indian-pii-200k` (`MIT`, `rev: 0146bc560e657a52a17113b9fb227498b751901a`, `template_disjoint_eval` `en-IN`/`en-US` `775` eligible): isolated **`test_indian_stress` only** (`real_world_eval` excluded; preserves unsupported `AADHAAR`, `PAN_CARD`, `UPI_ID` separately).
+- **Exclusions & Leakage Verification:** `379` records excluded (`36` Nemotron + `76` Gretel suspect negatives failing secondary regex screening, `37` OpenPII + `225` Maskara empty-canonical rows excluded so incomplete schemas never poison negative `O` labels, and `5` exact duplicates in Gretel Finance). Includes `5,010` verified zero-PII negatives (`3,575` train, `626` val, `739` `test_in_domain`, `70` `test_template_heldout`). Post-split checks confirmed `0` exact-text, `template_sha256`, or held-out `document_type` leaks between train/val and any `test_*` split.
+- **Partitions & Integrity (`frozen_test_manifest.json` SHA-256 `1ad721f73556479c25e5bb5329c9eef79d9a3322ec82019f7f3409c02ad414ad`):** `train = 19,943`, `validation = 3,464`, `test_in_domain = 4,095`, `test_template_heldout = 381`, `test_source_heldout = 963`, `test_indian_stress = 775`.
+- **Re-Running PII Acquisition & Preprocessing:**
 
   ```powershell
   .\.venv\Scripts\python.exe -u -m ml.pii.acquire_data
@@ -169,10 +180,28 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
 
 ---
 
-## Stage 2 Phase 2.3 Preprocessed Training/Validation Data (`E:/DocuSafe_PII_Data/processed`)
+## Stage 2 Preprocessed Training Data, Schema Contract & Colab Reproducibility (`<PII_DATA_DIR>/processed`)
 
-- **Strict Isolation:** Only `train` (`19,943` docs -> `27,169` windows, `28.86 MiB` ZSTD Parquet) and `validation` (`3,464` docs -> `4,692` windows, `4.96 MiB` ZSTD Parquet) are preprocessed; all four frozen evaluation partitions (`test_in_domain`, `test_template_heldout`, `test_source_heldout`, `test_indian_stress`) and `reports/frozen_test_manifest.json` (`1ad721f73556479c25e5bb5329c9eef79d9a3322ec82019f7f3409c02ad414ad`) remain untouched.
-- **Tokenizer Cache (`0.619 MiB`):** Pinned `distilbert/distilbert-base-cased` (`rev 6ea81172465e8b0ad3fddeed32b986cdcdcffcf0`, `tokenizer.json`, `tokenizer_config.json`, `vocab.txt` only — zero model weights, zero PyTorch dependency).
+- **Strict Isolation & Fingerprints:** Only `train` (`19,943` docs -> `27,169` windows, `28.86 MiB` ZSTD Parquet, SHA-256 `098f1e96ff060049af66a95a10ecf5d08bb94bd77402a08df6943824a40f2e5d`) and `validation` (`3,464` docs -> `4,692` windows, `4.96 MiB` ZSTD Parquet, SHA-256 `3e7eda0a1011130537d80a37cf23115be9e32612f9bf478a7057a892959ff030`) are preprocessed. All four frozen test partitions remain untouched.
+- **Tokenizer Cache (`0.619 MiB`):** Pinned `distilbert/distilbert-base-cased` (`rev 6ea81172465e8b0ad3fddeed32b986cdcdcffcf0`, `do_lower_case=False`): `tokenizer.json` (`5b3360be30cdf39081153cf9d30bfb0503c011462fc9f77f097127c83ef0f4d9`), `tokenizer_config.json` (`0f6d13e6f4da6f9e24f22ada6bc3be571123d858d7c0c05a8a7cd55a9c23c2e8`), `vocab.txt` (`eeaa9875b23b04b4c54ef759d03db9d1ba1554838f8fb26c5d96fa551df93d02`). Stage 1 `clean_and_mask_text()` is **never** applied before Stage 2 tokenization so `[start, end)` offsets align 1:1.
+- **Canonical 9-Category BIO Schema (`19` tags, [ml/pii/schema.py](ml/pii/schema.py)):** `0`: `O`, `1–2`: `PERSON`, `3–4`: `EMAIL`, `5–6`: `PHONE`, `7–8`: `ADDRESS`, `9–10`: `DOB`, `11–12`: `ID_NUMBER`, `13–14`: `PASSPORT`, `15–16`: `BANK_ACCOUNT`, `17–18`: `CREDIT_CARD`, `-100`: `IGNORE_LABEL_ID`. Indian identifiers (`AADHAAR`, `PAN`, `UPI_ID`) remain outside the learned DistilBERT schema and are handled via deterministic hybrid rules (`ml/pii/hybrid.py`).
+- **Partial-Label Bitmask & Sliding-Window Contract ([ml/pii/tokenization.py](ml/pii/tokenization.py)):**
+  - `allowed_label_masks` (19-bit int): `0` = ignored (`[CLS]`, `[SEP]`, unsupported spans, non-owner overlap tokens); `1 << bio_label` = verified entity token; `1` = fully supervised `O` (`gretel_finance`); `24577` (`1 | (1<<13) | (1<<14)`) = category-restricted `O` for `nemotron_pii` (missing `PASSPORT` labels) so unannotated passports are not penalized as negatives.
+  - Sliding windows (`max_length=384`, `usable_content=382`, `stride=64`, `step=318`) assign every entity span and background token to **exactly one owner window** (non-owners keep `attention_mask=1` context with `bio_labels=-100`, `supervision_mask=0`).
+  - Nested subsets (`training_subset_manifest.json`): `smoke` (`300/60` docs, `418/88` windows), `representative` (`5,000/900` docs, `6,797/1,240` windows), `full` (`19,943/3,464` docs, `27,169/4,692` windows).
 - **Reconciliation & Audit Fidelity (`100%` Exact Accounting):** `30,000` raw records (`206,739` raw annotations) -> `-713` OpenPII merged sub-spans = `206,026` (`104,027` canonical + `101,999` unsupported) -> `-212` overlapping canonical dropped (`206` Gretel + `6` Maskara) - `374` unverified negatives (`818` unsupported) - `5` exact duplicates (`7` canonical, `3` unsupported) = **`29,621` surviving records with `204,986` surviving annotations (`103,808` canonical + `101,178` unsupported)**.
-- **OpenPII-1M Licensing Audit (`openpii_license_audit.json`):** Verified at pinned revision `ecfdc547` (`yaml license: other`, `license_name: cc-by-4.0`, README explicitly `CC-BY-4.0` synthetic-only with no separate conflicting license file).
-- **Subsets & Schema Contract:** See [docs/pii_preprocessing.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_preprocessing.md) and [docs/pii_training_data_contract.md](file:///c:/Users/DELL/Desktop/RAG%20Project/docs/pii_training_data_contract.md).
+- **Standalone Colab Training Bundle Export CLI ([ml/pii/export_training_bundle.py](ml/pii/export_training_bundle.py)):**
+  Generates the minimal, test-excluded GPU bundle (`<PII_DATA_DIR>/external/colab_training_bundle.zip`, `34.07 MiB`, `28` files, zero raw document text, zero frozen test records, zero credentials) for upload to Google Colab T4 GPU:
+
+  ```powershell
+  .\.venv\Scripts\python.exe -m ml.pii.export_training_bundle
+  ```
+
+  1. Open [notebooks/DocuSafe_PII_Training.ipynb](notebooks/DocuSafe_PII_Training.ipynb) in Google Colab (**T4 GPU** runtime; dependencies documented in [requirements-stage2-gpu.txt](requirements-stage2-gpu.txt)).
+  2. Upload `colab_training_bundle.zip` (note: keep Colab's native CUDA `torch` install; notebook defaults to **stable FP32 `fp16=False`** and `RUN_FULL_TRAINING = False` until Stage B smoke checks pass).
+  3. Export allowlisted artifacts (`colab_trained_pii_artifacts.zip`) and import safely locally via:
+
+     ```powershell
+     .\.venv\Scripts\python.exe -m ml.pii.import_model --archive <path_to_colab_trained_pii_artifacts.zip>
+     ```
+- **Known Stage 2 Data Limitations:** Training and evaluation corpora are `100%` synthetic (no real scanned customer documents). `PASSPORT` validation support is small (`80` entities). `somukandula/maskara-indian-pii-200k` consists largely of short Hinglish/JSON text with synthetic 12-digit numbers that frequently fail real ISO Verhoeff Aadhaar checksums.

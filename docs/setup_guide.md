@@ -16,8 +16,8 @@ This guide provides reproducible instructions to install and run DocuMind locall
 ## 2. Clone Repository & Create Virtual Environment
 
 ```bash
-git clone <repository-url>
-cd "RAG Project"
+git clone https://github.com/atharva-0605/DocuMind.git
+cd DocuMind
 ```
 
 ### Windows (PowerShell)
@@ -41,6 +41,10 @@ pip check
 ```
 
 > **Note:** `requirements.txt` includes `--extra-index-url https://download.pytorch.org/whl/cpu` and pins `torch==2.15.0+cpu` so local installations stay CPU-friendly without CUDA downloads. (`requirements-stage2-gpu.txt` is reserved only for Colab/CUDA PII retraining.)
+
+> **Note on Legacy Identifiers:** `DOCUSAFE_*` environment variable names and default `docusafe` / `docusafe_rag` PostgreSQL identifiers are intentionally preserved for backward compatibility with local `.env` files, tests, and Streamlit Community Cloud secrets.
+
+> **Optional Cloud Provisioning:** For headless cloud deployments, `ml/provision_models.py` supports opt-in SHA-256-verified archive download (`DOCUSAFE_MODELS_AUTO_PROVISION=true`) and pinned `all-MiniLM-L6-v2` provisioning (`RAG_EMBEDDING_AUTO_PROVISION=true`), plus optional managed single-worker Uvicorn startup (`DOCUSAFE_EMBEDDED_BACKEND=true`). All default to `false` for local development.
 
 ---
 
@@ -96,7 +100,7 @@ Large binary weights (`.joblib`, `.safetensors`, `.bin`) are excluded from Git v
 | Model Component | Expected Directory | Required Artifacts | Acquisition / Verification |
 |---|---|---|---|
 | **Stage 1 Active Classifier (`v2`)** | `models/v2/` + `models/active_model.json` | `logistic_regression_ts_pipeline.joblib`, `similarity_index.joblib`, `rejection_config.json` | Train locally via `python -m ml.train` + `python -m ml.improve_v2` (after dataset acquisition per [DATASETS.md](../DATASETS.md)) or copy verified `models/v2/` artifacts. Verify with `python -m ml.manage_active_model verify --version v2`. |
-| **Stage 2 PII Detector (`full`)** | `models/pii/full/best_model/` | `model.safetensors` (SHA-256 `a350ac38...`), `config.json`, `tokenizer.json`, `tokenizer_config.json`, `vocab.txt`, `label_mappings.json`, `checksums.json` | Fine-tune via `notebooks/DocuSafe_PII_Training.ipynb` and import archive via `python -m ml.pii.import_model --archive <zip_path>`, or place verified artifacts in `models/pii/full/best_model/`. |
+| **Stage 2 PII Detector (`full`)** | `models/pii/full/best_model/` | `model.safetensors` (SHA-256 `a350ac38...`), `config.json`, `tokenizer.json`, `tokenizer_config.json`, `vocab.txt`, `label_mappings.json`, `checksums.json` | Export bundle via `python -m ml.pii.export_training_bundle`, fine-tune via [notebooks/DocuSafe_PII_Training.ipynb](../notebooks/DocuSafe_PII_Training.ipynb) (Colab deps in [requirements-stage2-gpu.txt](../requirements-stage2-gpu.txt)), and import via `python -m ml.pii.import_model --archive <zip_path>`, or place verified artifacts in `models/pii/full/best_model/`. |
 | **Stage 4 Embedding Model** | `models/embeddings/all-MiniLM-L6-v2/` | Snapshot of `sentence-transformers/all-MiniLM-L6-v2` (revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`) | Download once via `huggingface_hub.snapshot_download("sentence-transformers/all-MiniLM-L6-v2", revision="1110a243fdf4706b3f48f1d95db1a4f5529b4d41", local_dir="models/embeddings/all-MiniLM-L6-v2")` so runtime remains 100% offline (`RAG_EMBEDDING_LOCAL_FILES_ONLY=true`). |
 
 ---

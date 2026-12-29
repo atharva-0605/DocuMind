@@ -1,4 +1,4 @@
-"""Reusable, budget-aware dataset acquisition script for DocuSafe AI Stage 1."""
+"""Reusable, budget-aware dataset acquisition script for DocuMind Stage 1."""
 
 from __future__ import annotations
 
@@ -58,9 +58,22 @@ CLASS_FOLDER: dict[str, str] = {
     UNKNOWN_CLASS: "unknown",
 }
 
-DEFAULT_UA = "DocuSafeAI/1.0 (dataset-acquisition)"
-SEC_UA = "DocuSafeAI atharvapawar0605@gmail.com"
+DEFAULT_UA = "DocuMind/1.0 (dataset-acquisition)"
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+
+
+def resolve_sec_user_agent() -> str:
+    """Resolve an SEC EDGAR Fair-Access compliant User-Agent from environment variables."""
+    explicit_ua = os.getenv("SEC_EDGAR_USER_AGENT", "").strip()
+    if explicit_ua:
+        return explicit_ua
+    contact_email = os.getenv("SEC_EDGAR_CONTACT_EMAIL", "").strip()
+    if contact_email:
+        return f"DocuMind/1.0 ({contact_email})"
+    raise RuntimeError(
+        "SEC EDGAR requests require a contact identifier. Set SEC_EDGAR_CONTACT_EMAIL "
+        "(or SEC_EDGAR_USER_AGENT) in your environment or .env before running SEC acquisition."
+    )
 
 
 class BudgetExceededError(RuntimeError):
@@ -593,12 +606,13 @@ def collect_sec_upload_letters(tracker: BudgetTracker, rng: random.Random, limit
     ]
     cands: list[CandidateDoc] = []
     seen_adsh: set[str] = set()
+    sec_ua = resolve_sec_user_agent()
     for startdt, enddt in year_ranges:
         url = (
             "https://efts.sec.gov/LATEST/search-index"
             f"?forms=UPLOAD&dateRange=custom&startdt={startdt}&enddt={enddt}"
         )
-        data = fetch_json(url, tracker, user_agent=SEC_UA)
+        data = fetch_json(url, tracker, user_agent=sec_ua)
         hits = list(data.get("hits", {}).get("hits", []))  # type: ignore[union-attr]
         rng.shuffle(hits)
         for h in hits:
@@ -628,7 +642,7 @@ def collect_sec_upload_letters(tracker: BudgetTracker, rng: random.Random, limit
                     license_name="Public Domain (17 U.S.C. 105)",
                     usage_status="public_domain_unrestricted",
                     fetch_url=pdf_url,
-                    user_agent=SEC_UA,
+                    user_agent=sec_ua,
                     request_delay=0.15,
                 )
             )

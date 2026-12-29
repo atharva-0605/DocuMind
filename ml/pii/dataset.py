@@ -1,7 +1,7 @@
 """Model-ready Parquet dataset loading and dynamic batch collation for Stage 2 PII training.
 
 Supports loading 'train' and 'validation' splits and deterministic coverage-aware subsets
-('smoke', 'representative', 'full') from E:/DocuSafe_PII_Data/processed/ with strict validation
+('smoke', 'representative', 'full') from <PII_DATA_DIR>/processed/ with strict validation
 of columns, completeness, BIO/bitmask invariants, and explicit failure on oversized windows.
 """
 

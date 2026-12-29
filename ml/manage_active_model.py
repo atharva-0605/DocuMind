@@ -105,7 +105,7 @@ def switch_active_model(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Activate or rollback verified DocuSafe AI model versions.")
+    parser = argparse.ArgumentParser(description="Activate or rollback verified DocuMind model versions.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     for cmd in ("activate", "rollback"):

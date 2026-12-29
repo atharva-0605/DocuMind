@@ -464,7 +464,7 @@ def check_database_readiness(
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI initialization utility
-    parser = argparse.ArgumentParser(description="Initialize DocuSafe AI RAG PostgreSQL + pgvector schema safely.")
+    parser = argparse.ArgumentParser(description="Initialize DocuMind RAG PostgreSQL + pgvector schema safely.")
     parser.add_argument("--schema", default=None, help="Target PostgreSQL schema (default from settings).")
     args = parser.parse_args()
     status = initialize_database_schema(schema_name=args.schema)

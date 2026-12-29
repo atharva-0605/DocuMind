@@ -1,6 +1,6 @@
 """Stage 3, Phase 3.4 unified semantic fallback and privacy-aware document analysis workflow.
 
-Orchestrates existing DocuSafe AI services without duplicating logic or re-running
+Orchestrates existing DocuMind services without duplicating logic or re-running
 expensive local inference across explicit review checkpoints:
   1. Document ingestion & layout-aware text extraction (reuses Phase 2.8 backend extractor)
   2. Stage 1 classical ML classification (active V2 TF-IDF + calibrated LinearSVC)

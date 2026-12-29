@@ -1,8 +1,8 @@
 """Incremental Version 3 preprocessing, leakage/duplicate verification, and split locking.
 
 Reuses ml/preprocess.py extraction, cleaning, PII masking, quality checks, and
-MinHash deduplication ONLY for newly acquired V3 documents under E:/DocuSafe_Data_V3,
-importing all 1,326 eligible Version 2 documents from E:/DocuSafe_Data_V2 without
+MinHash deduplication ONLY for newly acquired V3 documents under <DATA_DIR_V3>,
+importing all 1,326 eligible Version 2 documents from <DATA_DIR> without
 re-running OCR or mutating any V2 files.
 """
 

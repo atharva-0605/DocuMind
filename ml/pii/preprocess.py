@@ -1,6 +1,6 @@
 """Phase 2.3 reproducible batched preprocessing, tokenization, BIO alignment, and audit pipeline.
 
-Processes strictly 'train' and 'validation' splits from E:/DocuSafe_PII_Data/interim/validated_records.parquet
+Processes strictly 'train' and 'validation' splits from <PII_DATA_DIR>/interim/validated_records.parquet
 while preserving all frozen Stage 1 artifacts and Phase 2.2 frozen evaluation partitions untouched.
 Never logs raw document text or entity surface values into manifests or reports.
 """

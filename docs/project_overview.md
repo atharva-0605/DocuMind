@@ -73,7 +73,7 @@ DocuMind was engineered incrementally across six stages, keeping earlier verifie
 
 DocuMind demonstrates how to integrate classical ML, deep learning, generative AI, vector search, agentic orchestration, and full-stack web engineering into a single resource-bounded CPU-compatible system without sacrificing privacy transparency or deterministic verification.
 
-> **Current Posture:** Feature-frozen local/academic portfolio build (`production_approved = false`). External AI and optional Stage 4/5 features (`GENAI_ENABLED`, `RAG_ENABLED`, `AGENT_ENABLED`, `ADK_ENABLED`) default to `false`, and legacy unauthenticated dev sessions (`ALLOW_LEGACY_DEV_SESSIONS`) default to `false`. Dockerization and cloud deployment are scheduled separately for Phase 6.7.
+> **Current Posture:** Feature-frozen academic portfolio build (`production_approved = false`). External AI and optional Stage 4/5 features (`GENAI_ENABLED`, `RAG_ENABLED`, `AGENT_ENABLED`, `ADK_ENABLED`) default to `false`, and legacy unauthenticated dev sessions (`ALLOW_LEGACY_DEV_SESSIONS`) default to `false`. Optional Streamlit Community Cloud + Neon PostgreSQL deployment configuration (`packages.txt`, `ml/provision_models.py`, `DOCUSAFE_EMBEDDED_BACKEND`) is included and disabled by default for local runs.
 
 ---
 

@@ -1,5 +1,5 @@
 """Stage 1, Phase 1.3: Document text extraction, cleaning, quality filtering,
-deduplication, and group-aware data partitioning for DocuSafe AI.
+deduplication, and group-aware data partitioning for DocuMind.
 """
 
 from __future__ import annotations

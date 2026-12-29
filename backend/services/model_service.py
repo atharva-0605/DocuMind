@@ -16,7 +16,7 @@ from ml.rejection import load_verified_predictor
 
 
 class ModelService:
-    """Manages one-time startup loading and verification of the active DocuSafe ML model."""
+    """Manages one-time startup loading and verification of the active DocuMind ML model."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings

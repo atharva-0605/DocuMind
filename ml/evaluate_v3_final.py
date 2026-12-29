@@ -346,7 +346,7 @@ def _generate_plots(
     ax.bar(x + w / 2, [m[2] * 100 for m in metrics], w, label="Version 3", color="#0d6efd")
     ax.set_ylim(0, 108)
     ax.set_ylabel("Percentage (%)")
-    ax.set_title("DocuSafe AI: Frozen Version 2 vs. Version 3 Independent Evaluation")
+    ax.set_title("DocuMind: Frozen Version 2 vs. Version 3 Independent Evaluation")
     ax.set_xticks(x)
     ax.set_xticklabels([m[0] for m in metrics], rotation=15, ha="right")
     ax.legend()

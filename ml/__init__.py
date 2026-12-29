@@ -1,4 +1,4 @@
-"""DocuSafe AI — Stage 1 classical machine learning package."""
+"""DocuMind — Stage 1 classical machine learning package."""
 
 from ml.config import (
     DATA_DIR,
