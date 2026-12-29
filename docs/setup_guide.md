@@ -40,7 +40,7 @@ pip install -r requirements.txt
 pip check
 ```
 
-> **Note:** `requirements.txt` includes `--extra-index-url https://download.pytorch.org/whl/cpu` and pins `torch==2.15.0+cpu` so local installations stay CPU-friendly without CUDA downloads. (`requirements-stage2-gpu.txt` is reserved only for Colab/CUDA PII retraining.)
+> **Note:** `requirements.txt` includes `--extra-index-url https://download.pytorch.org/whl/cpu` and pins `torch==2.15.0+cpu` so local installations stay CPU-friendly without CUDA downloads. (`requirements-training.txt` is reserved only for Colab/CUDA PII retraining.)
 
 > **Note on Legacy Identifiers:** `DOCUSAFE_*` environment variable names and default `docusafe` / `docusafe_rag` PostgreSQL identifiers are intentionally preserved for backward compatibility with local `.env` files, tests, and Streamlit Community Cloud secrets.
 
@@ -99,9 +99,9 @@ Large binary weights (`.joblib`, `.safetensors`, `.bin`) are excluded from Git v
 
 | Model Component | Expected Directory | Required Artifacts | Acquisition / Verification |
 |---|---|---|---|
-| **Stage 1 Active Classifier (`v2`)** | `models/v2/` + `models/active_model.json` | `logistic_regression_ts_pipeline.joblib`, `similarity_index.joblib`, `rejection_config.json` | Train locally via `python -m ml.train` + `python -m ml.improve_v2` (after dataset acquisition per [DATASETS.md](../DATASETS.md)) or copy verified `models/v2/` artifacts. Verify with `python -m ml.manage_active_model verify --version v2`. |
-| **Stage 2 PII Detector (`full`)** | `models/pii/full/best_model/` | `model.safetensors` (SHA-256 `a350ac38...`), `config.json`, `tokenizer.json`, `tokenizer_config.json`, `vocab.txt`, `label_mappings.json`, `checksums.json` | Export bundle via `python -m ml.pii.export_training_bundle`, fine-tune via [notebooks/DocuSafe_PII_Training.ipynb](../notebooks/DocuSafe_PII_Training.ipynb) (Colab deps in [requirements-stage2-gpu.txt](../requirements-stage2-gpu.txt)), and import via `python -m ml.pii.import_model --archive <zip_path>`, or place verified artifacts in `models/pii/full/best_model/`. |
-| **Stage 4 Embedding Model** | `models/embeddings/all-MiniLM-L6-v2/` | Snapshot of `sentence-transformers/all-MiniLM-L6-v2` (revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`) | Download once via `huggingface_hub.snapshot_download("sentence-transformers/all-MiniLM-L6-v2", revision="1110a243fdf4706b3f48f1d95db1a4f5529b4d41", local_dir="models/embeddings/all-MiniLM-L6-v2")` so runtime remains 100% offline (`RAG_EMBEDDING_LOCAL_FILES_ONLY=true`). |
+| **Document Classifier (`v2` active)** | `models/v2/` + `models/active_model.json` | `logistic_regression_ts_pipeline.joblib`, `similarity_index.joblib`, `rejection_config.json` | Train locally via `python -m ml.train` + `python -m ml.improve_v2` (after dataset acquisition per [DATASETS.md](../DATASETS.md)) or copy verified `models/v2/` artifacts. Verify with `python -m ml.manage_active_model verify --version v2`. |
+| **PII Detector (`full`)** | `models/pii/full/best_model/` | `model.safetensors` (SHA-256 `a350ac38...`), `config.json`, `tokenizer.json`, `tokenizer_config.json`, `vocab.txt`, `label_mappings.json`, `checksums.json` | Export bundle via `python -m ml.pii.export_training_bundle`, fine-tune via [notebooks/pii_model_training.ipynb](../notebooks/pii_model_training.ipynb) (Colab deps in [requirements-training.txt](../requirements-training.txt)), and import via `python -m ml.pii.import_model --archive <zip_path>`, or place verified artifacts in `models/pii/full/best_model/`. |
+| **Embedding Model** | `models/embeddings/all-MiniLM-L6-v2/` | Snapshot of `sentence-transformers/all-MiniLM-L6-v2` (revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`) | Download once via `huggingface_hub.snapshot_download("sentence-transformers/all-MiniLM-L6-v2", revision="1110a243fdf4706b3f48f1d95db1a4f5529b4d41", local_dir="models/embeddings/all-MiniLM-L6-v2")` so runtime remains 100% offline (`RAG_EMBEDDING_LOCAL_FILES_ONLY=true`). |
 
 ---
 
@@ -177,7 +177,25 @@ streamlit run frontend/app.py --server.port 8501 --server.address 127.0.0.1
 
 ---
 
-## 8. Troubleshooting
+## 8. Workspace Pages & Quick Usage
+
+All 9 pages in the sidebar require an authenticated account (Argon2id password hashing; 5 failed logins / `60s` triggers temporary rate limiting):
+
+| Page | Usage |
+|---|---|
+| **Sign In & Register** | Create an account or sign in. Signing out revokes the session and clears transient buffers without deleting saved documents. |
+| **Dashboard** | Overview of indexed documents, masked PII totals, category chart, and recent sanitized activity. |
+| **Document Classification** | Upload single/batch files (`PDF`, `PNG`, `JPG`, `TIFF`; max `10 MiB`/file, `5` files / `30 MiB` batch) or paste text. Inspect prediction scores, OCR/structural warnings, or override the category manually. |
+| **Privacy Protection** | **Text Privacy Protection** masks extracted text only (`entity_replacement`, `partial_masking`, `complete_redaction`). Switch to **Document Redaction (PDF & Image)** to draw/toggle boxes on the interactive canvas, apply permanent redaction, verify selected regions, and download. |
+| **Document Analysis** | Upload a document, review the sanitized text and SHA-256 hash (**User Approval**), confirm any suggested category, inspect structured extraction and deterministic validation checks, and optionally generate a summary. |
+| **Document Library** | Index masked documents (`RAG_ENABLED=true`), browse or filter by category, run local semantic search, inspect chunk metadata, or delete documents. |
+| **AI Chatbot** | Ask questions over indexed documents (`RAG_ENABLED=true`). Review retrieved masked chunks before authorizing Gemini (`GENAI_ENABLED=true`) to generate citation-backed answers. |
+| **AI Agent** | Run natural-language requests or select from 9 explicit workflows (`AGENT_ENABLED=true`). Optional ADK intent routing (`ADK_ENABLED=true`) always pauses for user approval. |
+| **Settings** | Manage display name, default masking preferences, password rotation, and service readiness indicators. |
+
+---
+
+## 9. Troubleshooting
 
 | Symptom | Likely Cause | Resolution |
 |---|---|---|

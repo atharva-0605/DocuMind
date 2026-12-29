@@ -511,7 +511,7 @@ def test_complete_checkpoint_resume_validation_and_notebook_contract(tmp_path: P
         )
 
     # 3. Verify synchronized Colab notebook contract (FP32 default, consistent eval fp16, RUN_FULL_TRAINING=False, empty outputs, export manifests)
-    nb_path = Path("notebooks/DocuSafe_PII_Training.ipynb")
+    nb_path = Path("notebooks/pii_model_training.ipynb")
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert len(nb["cells"]) == 16
     assert "widgets" not in nb.get("metadata", {})

@@ -197,7 +197,7 @@ During Phase 1.3 source auditing (`ml/preprocess.py`), each acquired source was 
   .\.venv\Scripts\python.exe -m ml.pii.export_training_bundle
   ```
 
-  1. Open [notebooks/DocuSafe_PII_Training.ipynb](notebooks/DocuSafe_PII_Training.ipynb) in Google Colab (**T4 GPU** runtime; dependencies documented in [requirements-stage2-gpu.txt](requirements-stage2-gpu.txt)).
+  1. Open [notebooks/pii_model_training.ipynb](notebooks/pii_model_training.ipynb) in Google Colab (**T4 GPU** runtime; dependencies documented in [requirements-training.txt](requirements-training.txt)).
   2. Upload `colab_training_bundle.zip` (note: keep Colab's native CUDA `torch` install; notebook defaults to **stable FP32 `fp16=False`** and `RUN_FULL_TRAINING = False` until Stage B smoke checks pass).
   3. Export allowlisted artifacts (`colab_trained_pii_artifacts.zip`) and import safely locally via:
 
